@@ -6,7 +6,7 @@ propose maintenance work. It supplies two console scripts:
 
 | Script | Responsibility |
 | --- | --- |
-| `bugyi_chop_ci_watch` | Notify on CI failures and merge explicitly enabled, guarded release-please PRs |
+| `bugyi_chop_ci_watch` | Notify on CI failures, merge guarded release-please PRs, and dispatch stale heavy workflows |
 | `bugyi_chop_toobig_split` | One sequential condition-gated `%auto #split_file:<path>` agent per oversized Python file, routed through `@medium` |
 
 The scripts never launch agents themselves. `bugyi_chop_toobig_split` scans and
@@ -16,12 +16,14 @@ deduplication, workspace allocation, proposal launches, and the final action lif
 for those proposals.
 
 `bugyi_chop_ci_watch` is deliberately narrower. It never creates gates, launch
-requests, repair prompts, or Axe proposals. Its only mutation outside its own state and
-report files is a guarded `gh pr merge --merge|--squash|--rebase --match-head-commit`
+requests, repair prompts, or Axe proposals. Its GitHub mutations outside its own state
+and report files are a guarded `gh pr merge --merge|--squash|--rebase --match-head-commit`
 (the flag follows the repository's resolved `vars.merge_method`, default `merge`) for
-an eligible release-please PR when `vars.merge_enabled` is true and
-`SASE_CHOP_DRY_RUN=0` is explicitly present. Missing or true dry-run context suppresses
-merging and notifications.
+an eligible release-please PR when `vars.merge_enabled` is true, and a guarded
+`gh workflow run` of each repo's `heavy_workflows` when
+`vars.heavy_dispatch_every_hours` is a positive interval, the newest run is at least
+that old, and none is in flight. Both mutations require `SASE_CHOP_DRY_RUN=0`. Missing
+or true dry-run context suppresses merging, dispatching, and notifications.
 
 ## Installation
 
@@ -116,14 +118,20 @@ reported as `heavy_lane_not_green` or `heavy_lane_stale` otherwise. Both allowli
 re-checked, from a freshly fetched HEAD, during the final pre-merge reread. Leaving both
 lists empty preserves the pre-existing actstat-only behavior. `vars.merge_method`
 (`merge`, `squash`, or `rebase`; default `merge`) selects the `gh pr merge` flag.
+`vars.heavy_dispatch_every_hours` (default `0`, which disables dispatch) starts those
+same `heavy_workflows` on the default branch when the newest per-workflow run is at
+least that many hours old and none is in flight. A 15-minute cooldown after a live
+dispatch covers a run that is slow to appear in the list. Dispatch never changes
+release eligibility, incidents, or merge decisions; a failed read or dispatch is
+reported on the compact summary and the CI WATCH report.
 
-`vars.merge_method`, `vars.gating_workflows`, `vars.heavy_workflows`, and
-`vars.heavy_max_age_hours` each accept either the flat form shown above or a mapping.
-Mapping keys are release repository names in `owner/repo` form plus the reserved
-`default` key. Resolution is explicit repository entry, then mapping `default`, then the
-built-in default (`merge`, empty workflow lists, and `6` hours). Unknown repositories,
-non-string keys, malformed values, and invalid merge methods fail closed before the
-chop starts work.
+`vars.merge_method`, `vars.gating_workflows`, `vars.heavy_workflows`,
+`vars.heavy_max_age_hours`, and `vars.heavy_dispatch_every_hours` each accept either
+the flat form shown above or a mapping. Mapping keys are release repository names in
+`owner/repo` form plus the reserved `default` key. Resolution is explicit repository
+entry, then mapping `default`, then the built-in default (`merge`, empty workflow
+lists, `6` hours, and `0` dispatch hours). Unknown repositories, non-string keys,
+malformed values, and invalid merge methods fail closed before the chop starts work.
 
 Successful merge submissions are written durably with `notification_sent: false` before
 any SASE notification is attempted. The release notification is marked delivered only
@@ -175,6 +183,9 @@ vars:
     sase-org/sase: ["Full CI"]
   heavy_max_age_hours:
     default: 6
+  heavy_dispatch_every_hours:
+    default: 0
+    sase-org/sase: 2
 ```
 
 ## `toobig_split`

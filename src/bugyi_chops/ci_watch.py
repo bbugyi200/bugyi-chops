@@ -1,4 +1,4 @@
-"""Watch SASE CI health, notify on failures, and merge guarded release-please PRs."""
+"""Watch SASE CI health, notify on failures, merge guarded release PRs, and dispatch heavy CI."""
 
 from __future__ import annotations
 
@@ -45,15 +45,17 @@ MAX_REPOS = 50
 MAX_HEAD_RUNS = 20
 MAX_HEAD_JOBS = 100
 MAX_HEAD_EVIDENCE_REPOS_PER_TICK = 10
+MAX_WORKFLOW_RUNS = 20
 MAX_RELEASE_PR_DETAILS = 8
 MAX_STATE_RELEASES = 50
 MAX_FAILURE_JOBS_PER_NOTIFICATION = 8
 MAX_STEPS_PER_JOB = 5
 MAX_TEXT = 240
 MAX_PLUS_ONE_NOTE = 512
+DISPATCH_COOLDOWN = timedelta(minutes=15)
 STATE_FILE_NAME = "ci_watch_state.json"
-STATE_VERSION = 2
-SUPPORTED_STATE_VERSIONS = frozenset({1, 2})
+STATE_VERSION = 3
+SUPPORTED_STATE_VERSIONS = frozenset({1, 2, 3})
 LEGACY_RELEASE_LEDGER_FILE_NAME = "ci_watch_releases.json"
 LEGACY_RELEASE_REPORT_FILE_NAME = "ci_watch_releases.report.json"
 REPORT_FILE_NAME = "ci_watch.report.json"
@@ -397,6 +399,40 @@ def _run_workflow_name(run: Mapping[str, Any]) -> str:
     return "workflow"
 
 
+def _workflow_name(value: object) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > MAX_TEXT:
+        raise CiWatchError(f"invalid workflow name: {_bounded(value)!r}")
+    return _bounded(value.strip(), limit=120)
+
+
+def _normalize_listed_run(repo: str, workflow: str, item: Mapping[str, Any]) -> JsonObject:
+    status = item.get("status")
+    if not isinstance(status, str) or status.lower() not in KNOWN_RUN_STATUSES:
+        raise CiWatchError(f"{repo} {workflow} workflow runs contain an invalid status")
+    created_at = item.get("createdAt", item.get("created_at"))
+    if not isinstance(created_at, str) or not created_at.strip():
+        raise CiWatchError(f"{repo} {workflow} workflow run has an invalid created_at")
+    conclusion = item.get("conclusion")
+    updated_at = item.get("updatedAt", item.get("updated_at"))
+    run_id = item.get("databaseId", item.get("id"))
+    name = item.get("name")
+    workflow_name = item.get("workflowName", item.get("workflow_name"))
+    return {
+        "id": run_id,
+        "status": status.lower(),
+        "conclusion": conclusion.lower() if isinstance(conclusion, str) else conclusion,
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "name": name if isinstance(name, str) and name.strip() else workflow,
+        "workflow_name": (
+            workflow_name if isinstance(workflow_name, str) and workflow_name.strip() else workflow
+        ),
+        "html_url": item.get("url") or item.get("html_url"),
+        "event": item.get("event"),
+        "head_branch": item.get("headBranch", item.get("head_branch")),
+    }
+
+
 def _failing_steps(job: Mapping[str, Any]) -> tuple[str, ...]:
     raw_steps = job.get("steps")
     if not isinstance(raw_steps, list):
@@ -589,6 +625,7 @@ class ReleaseSettings:
     gating_workflows: tuple[str, ...]
     heavy_workflows: tuple[str, ...]
     heavy_max_age_hours: float
+    heavy_dispatch_every_hours: float = 0.0
 
 
 DEFAULT_RELEASE_SETTINGS = ReleaseSettings(
@@ -596,7 +633,18 @@ DEFAULT_RELEASE_SETTINGS = ReleaseSettings(
     gating_workflows=(),
     heavy_workflows=(),
     heavy_max_age_hours=DEFAULT_HEAVY_MAX_AGE_HOURS,
+    heavy_dispatch_every_hours=0.0,
 )
+
+
+@dataclass(frozen=True)
+class HeavyDispatchOutcome:
+    repo: str
+    workflow: str
+    decision: str
+    age: str
+    due_at: str | None = None
+    detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -720,6 +768,213 @@ def _evaluate_heavy_lane(
         if now - completed_at > timedelta(hours=max_age_hours):
             return "heavy_lane_stale"
     return None
+
+
+def _format_age(delta: timedelta | None) -> str:
+    if delta is None:
+        return "never"
+    total_seconds = max(int(delta.total_seconds()), 0)
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes = remainder // 60
+    if hours and minutes:
+        return f"{hours}h{minutes}m"
+    if hours:
+        return f"{hours}h"
+    return f"{minutes}m"
+
+
+def _newest_workflow_run(runs: Sequence[JsonObject]) -> JsonObject | None:
+    if not runs:
+        return None
+
+    def _created_at(run: JsonObject) -> str:
+        value = run.get("created_at")
+        return value if isinstance(value, str) else ""
+
+    return max(runs, key=_created_at)
+
+
+def _last_dispatch_at(state: Mapping[str, Any], repo: str, workflow: str) -> datetime | None:
+    raw = state.get("dispatches")
+    if not isinstance(raw, dict):
+        return None
+    workflows = raw.get(repo)
+    if not isinstance(workflows, dict):
+        return None
+    value = workflows.get(workflow)
+    if not isinstance(value, str):
+        return None
+    try:
+        return _parse_timestamp(value)
+    except ValueError:
+        return None
+
+
+def _record_dispatch(state: JsonObject, repo: str, workflow: str, now: datetime) -> None:
+    dispatches = state.setdefault("dispatches", {})
+    if not isinstance(dispatches, dict):
+        dispatches = {}
+        state["dispatches"] = dispatches
+    workflows = dispatches.get(repo)
+    if not isinstance(workflows, dict):
+        workflows = {}
+        dispatches[repo] = workflows
+    workflows[workflow] = now.isoformat()
+
+
+def _decide_heavy_dispatch(
+    runs: Sequence[JsonObject],
+    *,
+    interval_hours: float,
+    now: datetime,
+    last_dispatch_at: datetime | None,
+    cooldown: timedelta = DISPATCH_COOLDOWN,
+) -> tuple[str, datetime | None, datetime | None]:
+    """Return ``(decision, newest_created_at, due_at)`` for one heavy workflow."""
+    in_flight = any(str(run.get("status", "")).lower() in IN_FLIGHT_STATUSES for run in runs)
+    newest = _newest_workflow_run(runs)
+    newest_at: datetime | None = None
+    if newest is not None:
+        raw = newest.get("created_at")
+        if not isinstance(raw, str) or not raw.strip():
+            raise CiWatchError("heavy workflow run has an invalid created_at")
+        newest_at = _parse_timestamp(raw)
+    cadence_due_at = None if newest_at is None else newest_at + timedelta(hours=interval_hours)
+    if in_flight:
+        return "in-flight", newest_at, cadence_due_at
+    if last_dispatch_at is not None:
+        cooldown_until = last_dispatch_at + cooldown
+        if now < cooldown_until:
+            return "cooldown", newest_at, cooldown_until
+    if cadence_due_at is None or now >= cadence_due_at:
+        return "due", newest_at, cadence_due_at or now
+    return "not-due", newest_at, cadence_due_at
+
+
+def _heavy_dispatch_summary_line(item: HeavyDispatchOutcome) -> str:
+    line = f"heavy-dispatch {item.repo} {item.workflow} age={item.age} {item.decision}"
+    if item.decision in {"not-due", "cooldown"} and item.due_at:
+        line += f" due={item.due_at}"
+    if item.decision == "dispatch-failed" and item.detail:
+        line += f" detail={_bounded(item.detail)}"
+    return line
+
+
+def _run_heavy_dispatches(
+    *,
+    config: Config,
+    github: GitHubReader,
+    heads: Mapping[str, BranchHead],
+    state: JsonObject,
+    mode: str,
+    now: datetime,
+    counters: dict[str, int],
+    invocation: ChopInvocation,
+    operational_errors: list[str],
+) -> list[HeavyDispatchOutcome]:
+    """Dispatch stale heavy workflows independently of release and incident handling."""
+    outcomes: list[HeavyDispatchOutcome] = []
+    for repo in config.release_repositories:
+        settings = config.release_settings_for(repo)
+        if settings.heavy_dispatch_every_hours <= 0 or not settings.heavy_workflows:
+            continue
+        head = heads.get(repo)
+        if head is None:
+            try:
+                head = github.default_branch_head(repo)
+            except CiWatchError as error:
+                for workflow in settings.heavy_workflows:
+                    counters["dispatch_failed"] += 1
+                    outcomes.append(
+                        HeavyDispatchOutcome(
+                            repo=repo,
+                            workflow=workflow,
+                            decision="dispatch-failed",
+                            age="never",
+                            detail=_bounded(error),
+                        )
+                    )
+                continue
+        for workflow in settings.heavy_workflows:
+            try:
+                runs = github.named_workflow_runs(repo, workflow, head.branch)
+                decision, newest_at, due_at = _decide_heavy_dispatch(
+                    runs,
+                    interval_hours=settings.heavy_dispatch_every_hours,
+                    now=now,
+                    last_dispatch_at=_last_dispatch_at(state, repo, workflow),
+                )
+                age = _format_age(None if newest_at is None else now - newest_at)
+                due_label = due_at.isoformat() if due_at is not None else None
+                if due_label is not None:
+                    due_label = _format_timestamp(due_label, now)
+                if decision == "due":
+                    if mode == "live":
+                        result = github.dispatch_workflow(repo, workflow, head.branch)
+                        if result.returncode != 0:
+                            counters["dispatch_failed"] += 1
+                            outcomes.append(
+                                HeavyDispatchOutcome(
+                                    repo=repo,
+                                    workflow=workflow,
+                                    decision="dispatch-failed",
+                                    age=age,
+                                    due_at=due_label,
+                                    detail=_bounded(result.stderr or result.stdout) or "-",
+                                )
+                            )
+                            continue
+                        _record_dispatch(state, repo, workflow, now)
+                        try:
+                            _write_state(invocation, state)
+                        except OSError as error:
+                            operational_errors.append(
+                                f"state write failed after dispatch: {_bounded(error)}"
+                            )
+                        counters["dispatched"] += 1
+                        outcomes.append(
+                            HeavyDispatchOutcome(
+                                repo=repo,
+                                workflow=workflow,
+                                decision="dispatched",
+                                age=age,
+                                due_at=due_label,
+                            )
+                        )
+                    else:
+                        counters["dispatch_skipped"] += 1
+                        outcomes.append(
+                            HeavyDispatchOutcome(
+                                repo=repo,
+                                workflow=workflow,
+                                decision="would-dispatch",
+                                age=age,
+                                due_at=due_label,
+                            )
+                        )
+                    continue
+                counters["dispatch_skipped"] += 1
+                outcomes.append(
+                    HeavyDispatchOutcome(
+                        repo=repo,
+                        workflow=workflow,
+                        decision=decision,
+                        age=age,
+                        due_at=due_label,
+                    )
+                )
+            except CiWatchError as error:
+                counters["dispatch_failed"] += 1
+                outcomes.append(
+                    HeavyDispatchOutcome(
+                        repo=repo,
+                        workflow=workflow,
+                        decision="dispatch-failed",
+                        age="never",
+                        detail=_bounded(error),
+                    )
+                )
+    return outcomes
 
 
 @dataclass(frozen=True)
@@ -1049,6 +1304,56 @@ class GitHubReader:
             ]
         )
 
+    def named_workflow_runs(self, repo: str, workflow: str, branch: str) -> list[JsonObject]:
+        repo = _repo(repo)
+        branch = _branch(branch)
+        workflow_name = _workflow_name(workflow)
+        data = self._json(
+            [
+                "run",
+                "list",
+                "--repo",
+                repo,
+                "--workflow",
+                workflow_name,
+                "--branch",
+                branch,
+                "--limit",
+                str(MAX_WORKFLOW_RUNS),
+                "--json",
+                (
+                    "databaseId,status,conclusion,createdAt,updatedAt,"
+                    "name,url,workflowName,event,headBranch"
+                ),
+            ],
+            source=f"{repo} {workflow_name} workflow runs",
+        )
+        if not isinstance(data, list):
+            raise CiWatchError(f"{repo} {workflow_name} workflow runs are not an array")
+        if len(data) > MAX_WORKFLOW_RUNS:
+            raise CiWatchError(
+                f"{repo} {workflow_name} workflow runs exceed the bounded query limit"
+            )
+        if not all(isinstance(item, dict) for item in data):
+            raise CiWatchError(f"{repo} {workflow_name} workflow runs contain a non-object")
+        return [
+            _normalize_listed_run(repo, workflow_name, cast(Mapping[str, Any], item))
+            for item in data
+        ]
+
+    def dispatch_workflow(self, repo: str, workflow: str, branch: str) -> CommandResult:
+        return self._run(
+            [
+                "workflow",
+                "run",
+                _workflow_name(workflow),
+                "--repo",
+                _repo(repo),
+                "--ref",
+                _branch(branch),
+            ]
+        )
+
 
 def _notification_payload(
     notes: Sequence[str],
@@ -1230,6 +1535,10 @@ class Config:
     def heavy_max_age_hours(self) -> float:
         return self.default_release_settings.heavy_max_age_hours
 
+    @property
+    def heavy_dispatch_every_hours(self) -> float:
+        return self.default_release_settings.heavy_dispatch_every_hours
+
     def release_settings_for(self, repo: str) -> ReleaseSettings:
         repo = _repo(repo)
         for candidate, settings in self.release_settings:
@@ -1337,6 +1646,12 @@ def _positive_number_value(value: object, name: str) -> float:
     return float(value)
 
 
+def _non_negative_number_value(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+        raise CiWatchError(f"{name} must be a non-negative number")
+    return float(value)
+
+
 def _release_setting_key(
     value: object,
     *,
@@ -1422,11 +1737,19 @@ def _release_settings(
         DEFAULT_RELEASE_SETTINGS.heavy_max_age_hours,
         _positive_number_value,
     )
+    default_heavy_dispatch_every_hours, heavy_dispatch_every_hours = _release_setting_values(
+        values,
+        "heavy_dispatch_every_hours",
+        release_repositories,
+        DEFAULT_RELEASE_SETTINGS.heavy_dispatch_every_hours,
+        _non_negative_number_value,
+    )
     default_settings = ReleaseSettings(
         merge_method=default_merge_method,
         gating_workflows=default_gating_workflows,
         heavy_workflows=default_heavy_workflows,
         heavy_max_age_hours=default_heavy_max_age_hours,
+        heavy_dispatch_every_hours=default_heavy_dispatch_every_hours,
     )
     return default_settings, tuple(
         (
@@ -1436,6 +1759,9 @@ def _release_settings(
                 gating_workflows=gating_workflows.get(repo, default_gating_workflows),
                 heavy_workflows=heavy_workflows.get(repo, default_heavy_workflows),
                 heavy_max_age_hours=heavy_max_age_hours.get(repo, default_heavy_max_age_hours),
+                heavy_dispatch_every_hours=heavy_dispatch_every_hours.get(
+                    repo, default_heavy_dispatch_every_hours
+                ),
             ),
         )
         for repo in release_repositories
@@ -1467,6 +1793,9 @@ def _new_counters(repo_count: int) -> dict[str, int]:
         "notifications_failed": 0,
         "reports_published": 0,
         "reports_failed": 0,
+        "dispatched": 0,
+        "dispatch_skipped": 0,
+        "dispatch_failed": 0,
     }
 
 
@@ -1573,6 +1902,40 @@ def _sanitize_incident(raw: object, allowed: set[str]) -> JsonObject | None:
     return incident
 
 
+def _sanitize_dispatches(raw: object, allowed: set[str]) -> JsonObject:
+    if not isinstance(raw, dict):
+        return {}
+    result: JsonObject = {}
+    for repo_key, workflows in raw.items():
+        if (
+            not isinstance(repo_key, str)
+            or repo_key not in allowed
+            or not isinstance(workflows, dict)
+        ):
+            continue
+        try:
+            repo = _repo(repo_key)
+        except CiWatchError:
+            continue
+        cleaned: JsonObject = {}
+        for workflow, timestamp in workflows.items():
+            if (
+                not isinstance(workflow, str)
+                or not workflow.strip()
+                or not isinstance(timestamp, str)
+            ):
+                continue
+            try:
+                _workflow_name(workflow)
+                _parse_timestamp(timestamp)
+            except (CiWatchError, ValueError):
+                continue
+            cleaned[_bounded(workflow, limit=120)] = timestamp
+        if cleaned:
+            result[repo] = cleaned
+    return result
+
+
 def _synthesize_incident(failures: Mapping[str, Any]) -> JsonObject | None:
     announced: list[str] = []
     described: JsonObject = {}
@@ -1595,7 +1958,13 @@ def _synthesize_incident(failures: Mapping[str, Any]) -> JsonObject | None:
 
 
 def _empty_state() -> JsonObject:
-    return {"version": STATE_VERSION, "failures": {}, "releases": [], "incident": None}
+    return {
+        "version": STATE_VERSION,
+        "failures": {},
+        "releases": [],
+        "incident": None,
+        "dispatches": {},
+    }
 
 
 def _release_key(repo: str, number: int) -> str:
@@ -1814,6 +2183,7 @@ def _load_state(invocation: ChopInvocation, now: datetime, repos: Sequence[str])
         "failures": failures,
         "releases": releases[-MAX_STATE_RELEASES:],
         "incident": incident,
+        "dispatches": _sanitize_dispatches(raw.get("dispatches"), allowed),
     }
 
 
@@ -1937,6 +2307,7 @@ def _build_ci_watch_report(
     state: Mapping[str, Any],
     mode: str,
     now: datetime,
+    dispatch_outcomes: Sequence[HeavyDispatchOutcome] = (),
 ) -> ChopReport:
     report = start_report("CI WATCH")
     headline = (
@@ -2029,6 +2400,39 @@ def _build_ci_watch_report(
             tone=_release_reason_tone(reason),
             glyph="✓" if reason == "merged" else "◆",
         )
+
+    if dispatch_outcomes:
+        report.heading("HEAVY DISPATCH")
+        dispatch_rows = report.rows(columns=("REPOSITORY", "WORKFLOW", "AGE", "DECISION"))
+        for item in dispatch_outcomes:
+            decision = item.decision
+            if item.decision == "not-due" and item.due_at:
+                decision = f"not-due due={item.due_at}"
+            elif item.decision == "cooldown" and item.due_at:
+                decision = f"cooldown due={item.due_at}"
+            elif item.decision == "dispatch-failed" and item.detail:
+                decision = f"dispatch-failed {_bounded(item.detail, limit=80)}"
+            dispatch_tone: Tone = (
+                "ok"
+                if item.decision == "dispatched"
+                else "error"
+                if item.decision == "dispatch-failed"
+                else "warn"
+                if item.decision in {"in-flight", "would-dispatch", "cooldown"}
+                else "muted"
+            )
+            dispatch_glyph = {
+                "dispatched": "✓",
+                "would-dispatch": "◆",
+                "in-flight": "◆",
+                "cooldown": "◆",
+                "dispatch-failed": "▲",
+            }.get(item.decision, "·")
+            dispatch_rows.row(
+                (item.repo, item.workflow, item.age, decision),
+                tone=dispatch_tone,
+                glyph=dispatch_glyph,
+            )
 
     report.heading("RECENT SUBMISSIONS")
     recent_rows = report.rows(columns=("REPOSITORY", "PR", "VERSION", "SUBMITTED", "NOTICE"))
@@ -2910,6 +3314,18 @@ def build_ci_watch_result(
             continue
         release_plans.append(plan)
 
+    dispatch_outcomes = _run_heavy_dispatches(
+        config=config,
+        github=github,
+        heads=heads,
+        state=state,
+        mode=mode,
+        now=now,
+        counters=counters,
+        invocation=invocation,
+        operational_errors=operational_errors,
+    )
+
     for plan in release_plans:
         repo = plan.repo
         settings = config.release_settings_for(repo)
@@ -3053,6 +3469,7 @@ def build_ci_watch_result(
         state,
         mode,
         now,
+        dispatch_outcomes,
     )
     report_path: Path | None = None
     if mode == "live":
@@ -3080,7 +3497,11 @@ def build_ci_watch_result(
             )
         )
 
-    status: str = "ok" if counters["merged"] or counters["notifications_sent"] else "no_op"
+    status: str = (
+        "ok"
+        if counters["merged"] or counters["notifications_sent"] or counters["dispatched"]
+        else "no_op"
+    )
     result_reason: str | None = None if status == "ok" else "no_actions"
     if operational_errors or counters["notifications_failed"] or counters["reports_failed"]:
         status = "check_error"
@@ -3099,9 +3520,22 @@ def build_ci_watch_result(
         reason=result_reason,
         report=report,
     )
+    for item in dispatch_outcomes:
+        invocation.logger.info(_heavy_dispatch_summary_line(item))
     ledger = {
         "mode": mode,
         "repositories": ledger_repos,
+        "heavy_dispatches": [
+            {
+                "repo": item.repo,
+                "workflow": item.workflow,
+                "decision": item.decision,
+                "age": item.age,
+                "due_at": item.due_at,
+                "detail": item.detail,
+            }
+            for item in dispatch_outcomes
+        ],
         "release_plans": [
             {
                 "repo": plan.repo,
@@ -3125,14 +3559,15 @@ def main() -> None:
     run_chop(
         CHOP_NAME,
         """\
-Sweep SASE CI, send durable incident-combination notifications, and guard
-release-please merges.
+Sweep SASE CI, send durable incident-combination notifications, guard
+release-please merges, and dispatch stale heavy workflows.
 
 The chop never creates gates, launches agents, or emits repair proposals. It may
 only query actstat and GitHub, merge an explicitly eligible release-please PR
-using the configured merge method in live mode, publish the combined CI WATCH
-report, and call `sase notify create` or `sase notify +1` for required release
-or failure notifications.
+using the configured merge method in live mode, dispatch a configured heavy
+workflow with `gh workflow run` when the newest run is stale and none is in
+flight, publish the combined CI WATCH report, and call `sase notify create` or
+`sase notify +1` for required release or failure notifications.
 """.strip(),
         build_ci_watch_result,
     )

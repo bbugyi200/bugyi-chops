@@ -247,6 +247,10 @@ class FakeGitHub:
             TELEGRAM: {"merge", "squash", "rebase"},
         }
         self.merge_method_allowed_calls: list[tuple[str, str]] = []
+        self.named_runs: dict[tuple[str, str], list[dict[str, Any]] | Exception] = {}
+        self.named_run_calls: list[tuple[str, str, str]] = []
+        self.dispatch_results: dict[tuple[str, str], CommandResult | Exception] = {}
+        self.dispatch_calls: list[tuple[str, str, str]] = []
 
     def default_branch_head(self, repo: str) -> BranchHead:
         value = self.heads[repo]
@@ -295,6 +299,20 @@ class FakeGitHub:
         if isinstance(value, Exception):
             raise value
         return merge_method in value
+
+    def named_workflow_runs(self, repo: str, workflow: str, branch: str) -> list[dict[str, Any]]:
+        self.named_run_calls.append((repo, workflow, branch))
+        value = self.named_runs.get((repo, workflow), [])
+        if isinstance(value, Exception):
+            raise value
+        return list(value)
+
+    def dispatch_workflow(self, repo: str, workflow: str, branch: str) -> CommandResult:
+        self.dispatch_calls.append((repo, workflow, branch))
+        value = self.dispatch_results.get((repo, workflow), CommandResult(0))
+        if isinstance(value, Exception):
+            raise value
+        return value
 
 
 class FakeNotifier:
@@ -1326,12 +1344,25 @@ def test_release_gate_config_validation_and_defaults(tmp_path: Path) -> None:
         Config.from_invocation(_invocation(tmp_path, {**_vars(), "heavy_max_age_hours": 0}))
     with pytest.raises(CiWatchError, match="heavy_max_age_hours must be a positive number"):
         Config.from_invocation(_invocation(tmp_path, {**_vars(), "heavy_max_age_hours": True}))
+    with pytest.raises(CiWatchError, match="heavy_dispatch_every_hours must be a non-negative"):
+        Config.from_invocation(_invocation(tmp_path, {**_vars(), "heavy_dispatch_every_hours": -1}))
+    with pytest.raises(CiWatchError, match="heavy_dispatch_every_hours must be a non-negative"):
+        Config.from_invocation(
+            _invocation(tmp_path, {**_vars(), "heavy_dispatch_every_hours": True})
+        )
+    assert (
+        Config.from_invocation(
+            _invocation(tmp_path, {**_vars(), "heavy_dispatch_every_hours": 0})
+        ).heavy_dispatch_every_hours
+        == 0.0
+    )
 
     defaults = Config.from_invocation(_invocation(tmp_path, _vars()))
     assert defaults.merge_method == "merge"
     assert defaults.gating_workflows == ()
     assert defaults.heavy_workflows == ()
     assert defaults.heavy_max_age_hours == 6.0
+    assert defaults.heavy_dispatch_every_hours == 0.0
 
     configured = Config.from_invocation(
         _invocation(
@@ -1349,6 +1380,7 @@ def test_release_gate_config_validation_and_defaults(tmp_path: Path) -> None:
     assert configured.gating_workflows == ("CI", "Lint")
     assert configured.heavy_workflows == ("E2E",)
     assert configured.heavy_max_age_hours == 12.0
+    assert configured.heavy_dispatch_every_hours == 0.0
 
 
 def test_flat_release_settings_apply_to_every_release_repository(tmp_path: Path) -> None:
@@ -1387,6 +1419,7 @@ def test_mapped_release_settings_precedence_and_builtin_fallback(tmp_path: Path)
             "gating_workflows": {REPO: ["Master Gate"]},
             "heavy_workflows": {"default": ["Full CI"], TELEGRAM: []},
             "heavy_max_age_hours": {TELEGRAM: 12},
+            "heavy_dispatch_every_hours": {REPO: 2},
         }
     )
 
@@ -1397,24 +1430,28 @@ def test_mapped_release_settings_precedence_and_builtin_fallback(tmp_path: Path)
         gating_workflows=(),
         heavy_workflows=("Full CI",),
         heavy_max_age_hours=6.0,
+        heavy_dispatch_every_hours=0.0,
     )
     assert config.release_settings_for(REPO) == ReleaseSettings(
         merge_method="rebase",
         gating_workflows=("Master Gate",),
         heavy_workflows=("Full CI",),
         heavy_max_age_hours=6.0,
+        heavy_dispatch_every_hours=2.0,
     )
     assert config.release_settings_for(CORE) == ReleaseSettings(
         merge_method="squash",
         gating_workflows=(),
         heavy_workflows=("Full CI",),
         heavy_max_age_hours=6.0,
+        heavy_dispatch_every_hours=0.0,
     )
     assert config.release_settings_for(TELEGRAM) == ReleaseSettings(
         merge_method="squash",
         gating_workflows=(),
         heavy_workflows=(),
         heavy_max_age_hours=12.0,
+        heavy_dispatch_every_hours=0.0,
     )
 
 
@@ -2652,7 +2689,7 @@ def test_v1_sent_failures_migrate_to_incident_without_reannounce(
     assert notifier.plus_ones == []
     assert ledger["incident"]["decision"] == "silence"
     state = _state(tmp_path)
-    assert state["version"] == 2
+    assert state["version"] == ci_watch_module.STATE_VERSION
     assert state["incident"]["dedup_key"] == f"ci-failure/{REPO}"
     assert state["incident"]["announced"] == [REPO]
 
@@ -2967,3 +3004,382 @@ def test_incident_create_note_and_empty_delta_hint() -> None:
     assert loaded is not None
     assert loaded["notified_at"] == FIXED_NOW.isoformat()
     assert loaded["notification_sent"] is False
+
+
+def _dispatch_vars(**kwargs: Any) -> dict[str, Any]:
+    variables = _vars(releases=(REPO,), **kwargs)
+    variables["heavy_workflows"] = ["Full CI"]
+    variables["heavy_dispatch_every_hours"] = 2
+    return variables
+
+
+def _stale_full_ci() -> dict[str, Any]:
+    return _run("Full CI", created_at="2026-08-21T12:00:00Z", updated_at="2026-08-21T13:00:00Z")
+
+
+def _due_label(created_at: str, hours: float = 2) -> str:
+    due = datetime.fromisoformat(created_at.replace("Z", "+00:00")) + timedelta(hours=hours)
+    return ci_watch_module._format_timestamp(due.isoformat(), FIXED_NOW.astimezone())
+
+
+def test_heavy_dispatch_due_dispatches_in_live_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SASE_CHOP_DRY_RUN", "0")
+    github = FakeGitHub()
+    github.named_runs[(REPO, "Full CI")] = [_stale_full_ci()]
+    result, ledger, github, _ = _build(
+        tmp_path,
+        _observations(),
+        github=github,
+        variables=_dispatch_vars(),
+        clock=_clock_at(),
+    )
+    assert result["status"] == "ok"
+    assert result["counters"]["dispatched"] == 1
+    assert github.dispatch_calls == [(REPO, "Full CI", "master")]
+    assert github.named_run_calls == [(REPO, "Full CI", "master")]
+    assert ledger["heavy_dispatches"] == [
+        {
+            "repo": REPO,
+            "workflow": "Full CI",
+            "decision": "dispatched",
+            "age": "4h",
+            "due_at": _due_label("2026-08-21T12:00:00Z"),
+            "detail": None,
+        }
+    ]
+    state = _state(tmp_path)
+    assert state["dispatches"][REPO]["Full CI"] == FIXED_NOW.astimezone().isoformat()
+    report = _report(tmp_path)
+    rows = _rows(report, ["REPOSITORY", "WORKFLOW", "AGE", "DECISION"])
+    assert rows[0]["cells"][:3] == [REPO, "Full CI", "4h"]
+    assert rows[0]["cells"][3] == "dispatched"
+
+
+def test_heavy_dispatch_not_due_reports_due_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SASE_CHOP_DRY_RUN", "0")
+    github = FakeGitHub()
+    github.named_runs[(REPO, "Full CI")] = [
+        _run("Full CI", created_at="2026-08-21T15:00:00Z", updated_at="2026-08-21T15:30:00Z")
+    ]
+    result, ledger, github, _ = _build(
+        tmp_path,
+        _observations(),
+        github=github,
+        variables=_dispatch_vars(),
+        clock=_clock_at(),
+    )
+    assert result["counters"]["dispatched"] == 0
+    assert github.dispatch_calls == []
+    assert ledger["heavy_dispatches"][0]["decision"] == "not-due"
+    assert ledger["heavy_dispatches"][0]["age"] == "1h"
+    assert ledger["heavy_dispatches"][0]["due_at"] == _due_label("2026-08-21T15:00:00Z")
+
+
+@pytest.mark.parametrize("status", sorted(ci_watch_module.IN_FLIGHT_STATUSES))
+def test_heavy_dispatch_skips_in_flight_statuses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+) -> None:
+    monkeypatch.setenv("SASE_CHOP_DRY_RUN", "0")
+    github = FakeGitHub()
+    github.named_runs[(REPO, "Full CI")] = [
+        _run(
+            "Full CI",
+            status=status,
+            conclusion=None,
+            created_at="2026-08-21T10:00:00Z",
+            updated_at="2026-08-21T10:01:00Z",
+        )
+    ]
+    result, ledger, github, _ = _build(
+        tmp_path,
+        _observations(),
+        github=github,
+        variables=_dispatch_vars(),
+        clock=_clock_at(),
+    )
+    assert result["counters"]["dispatched"] == 0
+    assert github.dispatch_calls == []
+    assert ledger["heavy_dispatches"][0]["decision"] == "in-flight"
+
+
+def test_heavy_dispatch_dedupe_window_skips_redispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SASE_CHOP_DRY_RUN", "0")
+    github = FakeGitHub()
+    github.named_runs[(REPO, "Full CI")] = [_stale_full_ci()]
+    _build(
+        tmp_path,
+        _observations(),
+        github=github,
+        variables=_dispatch_vars(),
+        result_file="first.json",
+        clock=_clock_at(),
+    )
+    assert github.dispatch_calls == [(REPO, "Full CI", "master")]
+
+    later = FakeGitHub()
+    later.named_runs[(REPO, "Full CI")] = [_stale_full_ci()]
+    result, ledger, later, _ = _build(
+        tmp_path,
+        _observations(),
+        github=later,
+        variables=_dispatch_vars(),
+        result_file="cooldown.json",
+        clock=_clock_at(FIXED_NOW + timedelta(minutes=5)),
+    )
+    assert later.dispatch_calls == []
+    assert ledger["heavy_dispatches"][0]["decision"] == "cooldown"
+    assert result["counters"]["dispatch_skipped"] == 1
+
+    ready = FakeGitHub()
+    ready.named_runs[(REPO, "Full CI")] = [_stale_full_ci()]
+    result, ledger, ready, _ = _build(
+        tmp_path,
+        _observations(),
+        github=ready,
+        variables=_dispatch_vars(),
+        result_file="retry.json",
+        clock=_clock_at(FIXED_NOW + timedelta(minutes=16)),
+    )
+    assert ready.dispatch_calls == [(REPO, "Full CI", "master")]
+    assert ledger["heavy_dispatches"][0]["decision"] == "dispatched"
+
+
+def test_heavy_dispatch_dry_run_reports_would_dispatch_without_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SASE_CHOP_DRY_RUN", "1")
+    github = FakeGitHub()
+    github.named_runs[(REPO, "Full CI")] = [_stale_full_ci()]
+    result, ledger, github, _ = _build(
+        tmp_path,
+        _observations(),
+        github=github,
+        variables=_dispatch_vars(),
+        clock=_clock_at(),
+    )
+    assert result["status"] == "no_op"
+    assert result["counters"]["dispatched"] == 0
+    assert github.dispatch_calls == []
+    assert ledger["heavy_dispatches"][0]["decision"] == "would-dispatch"
+    assert not (tmp_path / STATE_FILE_NAME).exists()
+
+
+def test_heavy_dispatch_disabled_does_not_query(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SASE_CHOP_DRY_RUN", "0")
+    github = FakeGitHub()
+    github.named_runs[(REPO, "Full CI")] = [_stale_full_ci()]
+    absent, absent_ledger, absent_github, _ = _build(
+        tmp_path / "absent",
+        _observations(),
+        github=github,
+        variables=_vars(releases=(REPO,)),
+        clock=_clock_at(),
+    )
+    assert absent_github.named_run_calls == []
+    assert absent_github.dispatch_calls == []
+    assert absent_ledger["heavy_dispatches"] == []
+    assert absent["counters"]["dispatched"] == 0
+
+    disabled = FakeGitHub()
+    variables = _dispatch_vars()
+    variables["heavy_dispatch_every_hours"] = 0
+    result, ledger, disabled, _ = _build(
+        tmp_path / "zero",
+        _observations(),
+        github=disabled,
+        variables=variables,
+        clock=_clock_at(),
+    )
+    assert disabled.named_run_calls == []
+    assert disabled.dispatch_calls == []
+    assert ledger["heavy_dispatches"] == []
+    assert result["counters"]["dispatched"] == 0
+
+
+def test_heavy_dispatch_failure_leaves_merge_evaluation_untouched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SASE_CHOP_DRY_RUN", "0")
+    github = FakeGitHub()
+    github.numbers[REPO] = [10]
+    github.prs[(REPO, 10)] = [_pr(), _pr()]
+    github.branch_runs[REPO] = [
+        _run("Full CI", created_at="2026-08-21T14:00:00Z", updated_at="2026-08-21T15:00:00Z")
+    ]
+    github.named_runs[(REPO, "Full CI")] = [_stale_full_ci()]
+    github.dispatch_results[(REPO, "Full CI")] = CommandResult(1, "", "workflow dispatch denied")
+    variables = _dispatch_vars(merge_enabled=True)
+    result, ledger, github, _ = _build(
+        tmp_path,
+        _observations(),
+        github=github,
+        variables=variables,
+        clock=_clock_at(),
+    )
+    assert result["counters"]["merged"] == 1
+    assert result["counters"]["dispatch_failed"] == 1
+    assert [(plan.repo, plan.pr.number) for plan in github.merges] == [(REPO, 10)]
+    assert ledger["repositories"][REPO]["release_reason"] == "merged"
+    assert ledger["heavy_dispatches"][0]["decision"] == "dispatch-failed"
+    assert "workflow dispatch denied" in str(ledger["heavy_dispatches"][0]["detail"])
+
+    query_fail = FakeGitHub()
+    query_fail.numbers[REPO] = [10]
+    query_fail.prs[(REPO, 10)] = [_pr(), _pr()]
+    query_fail.branch_runs[REPO] = [
+        _run("Full CI", created_at="2026-08-21T14:00:00Z", updated_at="2026-08-21T15:00:00Z")
+    ]
+    query_fail.named_runs[(REPO, "Full CI")] = CiWatchError("per-workflow read failed")
+    result, ledger, query_fail, _ = _build(
+        tmp_path / "query",
+        _observations(),
+        github=query_fail,
+        variables=variables,
+        clock=_clock_at(),
+    )
+    assert result["counters"]["merged"] == 1
+    assert query_fail.dispatch_calls == []
+    assert ledger["heavy_dispatches"][0]["decision"] == "dispatch-failed"
+    assert ledger["repositories"][REPO]["release_reason"] == "merged"
+
+
+def test_heavy_dispatch_per_workflow_read_ignores_other_workflows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SASE_CHOP_DRY_RUN", "0")
+    github = FakeGitHub()
+    github.branch_runs[REPO] = [
+        _run(
+            "Master Gate",
+            status="in_progress",
+            conclusion=None,
+            created_at="2026-08-21T15:50:00Z",
+        )
+    ]
+    github.named_runs[(REPO, "Full CI")] = [_stale_full_ci()]
+    result, ledger, github, _ = _build(
+        tmp_path,
+        _observations(),
+        github=github,
+        variables=_dispatch_vars(),
+        clock=_clock_at(),
+    )
+    assert github.named_run_calls == [(REPO, "Full CI", "master")]
+    assert result["counters"]["dispatched"] == 1
+    assert ledger["heavy_dispatches"][0]["decision"] == "dispatched"
+
+
+def test_github_reader_lists_and_dispatches_named_workflows() -> None:
+    listed = [
+        {
+            "databaseId": 99,
+            "status": "completed",
+            "conclusion": "success",
+            "createdAt": "2026-08-21T12:00:00Z",
+            "updatedAt": "2026-08-21T13:00:00Z",
+            "name": "Full CI",
+            "url": f"https://github.com/{REPO}/actions/runs/99",
+            "workflowName": "Full CI",
+            "event": "schedule",
+            "headBranch": "master",
+        }
+    ]
+    runner = QueueRunner(CommandResult(0, json.dumps(listed)), CommandResult(0, "dispatched"))
+    github = GitHubReader("/gh", runner)
+    runs = github.named_workflow_runs(REPO, "Full CI", "master")
+    assert runs[0]["status"] == "completed"
+    assert runs[0]["created_at"] == "2026-08-21T12:00:00Z"
+    assert github.dispatch_workflow(REPO, "Full CI", "master").returncode == 0
+    assert runner.calls[0][0] == [
+        "/gh",
+        "run",
+        "list",
+        "--repo",
+        REPO,
+        "--workflow",
+        "Full CI",
+        "--branch",
+        "master",
+        "--limit",
+        "20",
+        "--json",
+        "databaseId,status,conclusion,createdAt,updatedAt,name,url,workflowName,event,headBranch",
+    ]
+    assert runner.calls[1][0] == [
+        "/gh",
+        "workflow",
+        "run",
+        "Full CI",
+        "--repo",
+        REPO,
+        "--ref",
+        "master",
+    ]
+
+
+def test_decide_heavy_dispatch_matrix() -> None:
+    now = FIXED_NOW
+    stale = [_stale_full_ci()]
+    assert (
+        ci_watch_module._decide_heavy_dispatch(
+            stale, interval_hours=2, now=now, last_dispatch_at=None
+        )[0]
+        == "due"
+    )
+    fresh = [_run("Full CI", created_at="2026-08-21T15:00:00Z")]
+    decision, _, due_at = ci_watch_module._decide_heavy_dispatch(
+        fresh, interval_hours=2, now=now, last_dispatch_at=None
+    )
+    assert decision == "not-due"
+    assert due_at == datetime(2026, 8, 21, 17, 0, tzinfo=UTC)
+    in_flight = [_run("Full CI", status="queued", conclusion=None)]
+    assert (
+        ci_watch_module._decide_heavy_dispatch(
+            in_flight, interval_hours=2, now=now, last_dispatch_at=None
+        )[0]
+        == "in-flight"
+    )
+    assert (
+        ci_watch_module._decide_heavy_dispatch(
+            stale,
+            interval_hours=2,
+            now=now,
+            last_dispatch_at=now - timedelta(minutes=5),
+        )[0]
+        == "cooldown"
+    )
+    assert (
+        ci_watch_module._decide_heavy_dispatch(
+            [], interval_hours=2, now=now, last_dispatch_at=None
+        )[0]
+        == "due"
+    )
+
+
+def test_sanitize_dispatches_drops_invalid_rows() -> None:
+    cleaned = ci_watch_module._sanitize_dispatches(
+        {
+            REPO: {"Full CI": FIXED_NOW.isoformat(), "bad": "nope", "": FIXED_NOW.isoformat()},
+            CORE: "not-a-map",
+            "bad repo": {"Full CI": FIXED_NOW.isoformat()},
+        },
+        {REPO, CORE},
+    )
+    assert cleaned == {REPO: {"Full CI": FIXED_NOW.isoformat()}}
