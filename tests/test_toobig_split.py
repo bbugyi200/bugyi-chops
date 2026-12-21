@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
 import subprocess
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -38,14 +39,19 @@ from bugyi_chops.toobig_split import (
     CLAN_SUMMARY_VIOLATION_STYLE,
     CLAN_SUMMARY_WARNING_STYLE,
     CLAN_SUMMARY_WIDTH,
+    MAX_PROPOSALS_ERROR,
     PROPOSAL_MODEL,
     FileEntry,
     _admission_prompt,
     _agent_name,
     _elide_path,
+    _file_digest,
+    _ledger_path,
     _line_count,
     _path_digest,
+    _priority_key,
     _render_clan_summary,
+    _select_entries,
     main,
 )
 
@@ -70,7 +76,7 @@ def _parse_condition_prompt(prompt: str, path: str, floor: int) -> tuple[str, st
     assert directives.wait_runners is None
     body = directives.if_code.source
     assert f"path={shlex.quote(path)}" in body
-    assert f"line_count >= {floor}" in body
+    assert f"line_count > {floor}" in body
     assert "%if" not in cleaned
     assert "line_count" not in cleaned
     assert "%queue(" not in cleaned
@@ -95,6 +101,12 @@ def _run_condition(repo: Path, body: str) -> int:
 def _write_lines(path: Path, count: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("x\n" * count, encoding="utf-8")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_toobig_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    monkeypatch.setenv("SASE_HOME", str(tmp_path / "sase-home"))
 
 
 def _known_project_resolver(repo: Path, project_file: Path) -> SimpleNamespace:
@@ -185,11 +197,13 @@ def _assert_planned_prompts_use_medium_model(prompts: list[str]) -> None:
 
 def _assert_planned_prompts_use_lumberjack_wait_runners(prompts: list[str]) -> None:
     assert prompts
-    assert all(prompt.count("%queue(runners=3)") == 1 for prompt in prompts)
-    assert all("priority=" not in prompt for prompt in prompts)
     parsed = [extract_prompt_directives(prompt)[1] for prompt in prompts]
     assert all(directives.wait_runners == 3 for directives in parsed)
     assert all(directives.wait_priority is None for directives in parsed)
+    for prompt in prompts:
+        assert "priority=" not in prompt
+        if "%queue(" in prompt:
+            assert "%queue(capacity=3)" in prompt or "%queue(runners=3)" in prompt
 
 
 def _keyed_markers(value: str) -> list[str]:
@@ -210,13 +224,25 @@ def _assert_keyed_basename_template(agent_name: str, path: str) -> None:
     assert "\\" not in agent_name
 
 
+def _require_typed_chop_launch() -> None:
+    module = pytest.importorskip("sase_core_rs")
+    if not hasattr(module, "validate_task_dispatch"):
+        pytest.skip("installed sase_core_rs is missing validate_task_dispatch")
+
+
 def _freeze_agent_name_allocation(monkeypatch: pytest.MonkeyPatch) -> None:
     import sase.agent.names as agent_names
 
     monkeypatch.setattr(agent_names, "get_reserved_agent_names", set)
     monkeypatch.setattr(agent_names, "get_reserved_clan_names", set)
-    monkeypatch.setattr(agent_names, "get_reserved_family_names", set)
     monkeypatch.setattr(agent_names, "agent_name_allocation_lock", nullcontext)
+    for name in (
+        "get_reserved_family_names",
+        "get_reserved_agent_session_names",
+        "get_reserved_agent_session_names_for_display",
+    ):
+        if hasattr(agent_names, name):
+            monkeypatch.setattr(agent_names, name, set)
 
 
 def _capturing_launcher(
@@ -345,39 +371,44 @@ def _stale_repo_behind_upstream(tmp_path: Path, paths: list[str]) -> Path:
     return repo
 
 
-def _scan_three_files(
+def _scan_listed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     run_chop_main: Callable[..., dict[str, Any]],
     repo: Path,
+    listed: dict[str, str],
+    *,
+    variables: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     scanner = _fake_toobig(tmp_path)
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_CALLS", str(tmp_path / "calls"))
-    monkeypatch.setenv("BUGYI_TEST_TOOBIG_SRC", "src/pkg/large.py\\nsrc/pkg/shared.py\\n")
-    monkeypatch.setenv("BUGYI_TEST_TOOBIG_TESTS", "tests/large.py\\n")
+    for tree, payload in listed.items():
+        monkeypatch.setenv(f"BUGYI_TEST_TOOBIG_{tree.upper()}", payload)
+    extra = {"toobig": str(scanner), **(variables or {})}
     return run_chop_main(
         main,
         tmp_path,
         monkeypatch,
         target=_target(repo),
-        variables={"toobig": str(scanner)},
+        variables=extra,
     )
 
 
 def test_clan_summary_has_canonical_text_styles_and_width() -> None:
     summary = _render_clan_summary(
         [
-            FileEntry("sase/ace/tui/app.py", 1_214),
-            FileEntry("sase/axe/run_agent_runner.py", 902),
-            FileEntry("tests/deep/path/test_foo.py", 731),
+            FileEntry("sase/ace/tui/app.py", 1_214, tree="src"),
+            FileEntry("sase/axe/run_agent_runner.py", 902, tree="src"),
+            FileEntry("tests/deep/path/test_foo.py", 731, tree="tests"),
         ],
         2,
         (1000, 850, 700),
+        selected=1,
     )
     rendered = Text.from_markup(summary)
 
     assert rendered.plain.splitlines() == [
-        "◆ TOOBIG SPLIT · 3 FILES",
+        "◆ TOOBIG SPLIT · 1 OF 3 FILES",
         *MISSION_LINES,
         "",
         "TARGETS",
@@ -385,7 +416,7 @@ def test_clan_summary_has_canonical_text_styles_and_width() -> None:
         "◆   902  sase/axe/run_agent_runner.py",
         "•   731  tests/deep/path/test_foo.py",
         "",
-        "2 scan roots · limits 1,000 / 850 / 700 lines · sequential queue",
+        "2 scan roots · limits 1,000 / 850 / 700 · floor 700 · worst-first",
     ]
     lines = rendered.split("\n")
     styled_lines = [line for line in lines if line.plain]
@@ -410,20 +441,21 @@ def test_clan_summary_has_canonical_text_styles_and_width() -> None:
 
 def test_clan_summary_handles_one_file_and_formats_custom_limits() -> None:
     summary = _render_clan_summary(
-        [FileEntry("src/only.py", 1_002)],
+        [FileEntry("src/only.py", 1_002, tree="src")],
         3,
         (12_000, 3_456, 1_001),
+        selected=1,
     )
     rendered = Text.from_markup(summary)
 
     assert rendered.plain.splitlines() == [
-        "◆ TOOBIG SPLIT · 1 FILE",
+        "◆ TOOBIG SPLIT · 1 OF 1 FILE",
         *MISSION_LINES,
         "",
         "TARGETS",
         "• 1,002  src/only.py",
         "",
-        "3 scan roots · limits 12,000 / 3,456 / 1,001 lines · sequential queue",
+        "3 scan roots · limits 12,000 / 3,456 / 1,001 · floor 1,001 · worst-first",
     ]
     assert max(line.cell_len for line in rendered.split("\n")) <= CLAN_SUMMARY_WIDTH
 
@@ -502,11 +534,11 @@ def test_clan_summary_caps_target_rows_and_reports_overflow() -> None:
         FileEntry(f"src/file_{index:02}.py", 2_000 - index)
         for index in range(CLAN_SUMMARY_MAX_ROWS + 2)
     ]
-    summary = _render_clan_summary(entries, 2, (1000, 850, 700))
+    summary = _render_clan_summary(entries, 2, (1000, 850, 700), selected=1)
     lines = Text.from_markup(summary).split("\n")
     target_block = lines[6:-2]
 
-    assert lines[0].plain == f"◆ TOOBIG SPLIT · {len(entries)} FILES"
+    assert lines[0].plain == f"◆ TOOBIG SPLIT · 1 OF {len(entries)} FILES"
     assert len(target_block) == CLAN_SUMMARY_MAX_ROWS + 1
     assert target_block[-1].plain == "…and 2 more"
     assert Style.parse(str(target_block[-1].spans[0].style)) == Style.parse(
@@ -523,12 +555,15 @@ def test_line_count_uses_newline_semantics_and_handles_missing_files(tmp_path: P
     assert _line_count(tmp_path / "missing.py") is None
 
 
-def test_scan_deduplicates_files_and_emits_stable_wait_chain(
+def test_scan_deduplicates_files_and_emits_one_worst_first_proposal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     run_chop_main: Callable[..., dict[str, Any]],
 ) -> None:
     repo = _prepare_repo(tmp_path)
+    paths = ["src/pkg/large.py", "src/pkg/shared.py", "tests/large.py"]
+    for path in paths:
+        _write_lines(repo / path, 701)
     scanner = _fake_toobig(tmp_path)
     calls = tmp_path / "calls"
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_CALLS", str(calls))
@@ -545,30 +580,23 @@ def test_scan_deduplicates_files_and_emits_stable_wait_chain(
     )
 
     assert result["status"] == "ok"
-    assert result["counters"] == {"files": 3, "proposals": 3, "trees": 2}
+    assert result["counters"] == {"files": 3, "proposals": 1, "trees": 2}
     proposals = result["proposed_launches"]
     _assert_raw_proposals_use_medium_model(proposals)
-    paths = ["src/pkg/large.py", "src/pkg/shared.py", "tests/large.py"]
-    for proposal, path in zip(proposals, paths, strict=True):
-        _parse_condition_prompt(proposal["prompt"], path, 700)
-    assert all(not proposal.get("dedupe_key") for proposal in proposals)
-    assert proposals[0]["wait_on"] is None
-    assert proposals[1]["wait_on"] == proposals[0]["id"]
-    assert proposals[2]["wait_on"] == proposals[1]["id"]
-    for proposal, path in zip(proposals, paths, strict=True):
-        _assert_keyed_basename_template(proposal["agent_name"], path)
-    assert proposals[0]["agent_name"] != proposals[2]["agent_name"]
+    assert len(proposals) == 1
+    _parse_condition_prompt(proposals[0]["prompt"], "src/pkg/large.py", 700)
+    assert not proposals[0].get("dedupe_key")
+    assert proposals[0].get("wait_on") is None
+    _assert_keyed_basename_template(proposals[0]["agent_name"], "src/pkg/large.py")
     assert proposals[0]["agent_name"].startswith("large.{@")
-    assert proposals[2]["agent_name"].startswith("large.{@")
-    assert all(proposal["clan"] == "toobig-@" for proposal in proposals)
-    assert {proposal["clan_summary"] for proposal in proposals} == {proposals[0]["clan_summary"]}
+    assert proposals[0]["clan"] == "toobig-@"
     summary_plain = Text.from_markup(proposals[0]["clan_summary"]).plain
-    assert "◆ TOOBIG SPLIT · 3 FILES" in summary_plain
-    assert "2 scan roots · limits 1,000 / 850 / 700 lines · sequential queue" in summary_plain
+    assert "◆ TOOBIG SPLIT · 1 OF 3 FILES" in summary_plain
+    assert "worst-first" in summary_plain
     assert "src/pkg/large.py" in summary_plain
     assert "src/pkg/shared.py" in summary_plain
     assert "tests/large.py" in summary_plain
-    assert all(proposal["workspace"] == "gh:example/demo" for proposal in proposals)
+    assert proposals[0]["workspace"] == "gh:example/demo"
     report_rows = next(block for block in result["report"]["blocks"] if block["kind"] == "rows")[
         "rows"
     ]
@@ -577,7 +605,7 @@ def test_scan_deduplicates_files_and_emits_stable_wait_chain(
         "src/pkg/shared.py",
         "tests/large.py",
     }
-    assert all(row["tone"] == "muted" and row["glyph"] == "·" for row in report_rows)
+    assert all(row["tone"] == "info" and row["glyph"] == "•" for row in report_rows)
     validate_chop_result(result)
     assert calls.read_text(encoding="utf-8").splitlines() == [
         "--files-only src 1000 850 700",
@@ -593,7 +621,7 @@ def test_scan_agent_name_uses_keyed_basename_not_parent_path(
     repo = _prepare_repo(tmp_path)
     long_path = "src/pkg/section_abcdefghijklmnopqrstuvwxyz0123456789/trailing_module.py"
     (repo / long_path).parent.mkdir(parents=True, exist_ok=True)
-    (repo / long_path).write_text("value = 1\n", encoding="utf-8")
+    _write_lines(repo / long_path, 701)
     scanner = _fake_toobig(tmp_path)
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_CALLS", str(tmp_path / "calls"))
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_SRC", f"{long_path}\n")
@@ -614,12 +642,14 @@ def test_scan_agent_name_uses_keyed_basename_not_parent_path(
     assert "section_abcdefghijklmnopqrstuvwxyz0123456789" not in name
 
 
-def test_sase_planning_emits_one_summary_and_promotes_a_surviving_tail(
+def test_sase_planning_emits_one_summary_for_the_selected_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     run_chop_main: Callable[..., dict[str, Any]],
 ) -> None:
     repo = _prepare_repo(tmp_path)
+    for path in ("src/pkg/large.py", "src/pkg/shared.py", "tests/large.py"):
+        _write_lines(repo / path, 701)
     scanner = _fake_toobig(tmp_path)
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_CALLS", str(tmp_path / "calls"))
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_SRC", "src/pkg/large.py\\nsrc/pkg/shared.py\\n")
@@ -633,6 +663,8 @@ def test_sase_planning_emits_one_summary_and_promotes_a_surviving_tail(
     )
     authored_summary = result["proposed_launches"][0]["clan_summary"]
     _assert_raw_proposals_use_medium_model(result["proposed_launches"])
+    assert len(result["proposed_launches"]) == 1
+    assert result["proposed_launches"][0].get("wait_on") is None
     prepared = prepare_chop_proposals("toobig_split", result, lumberjack_wait_runners=3)
     assert {proposal.clan_summary for proposal in prepared} == {authored_summary}
     assert all(proposal.model == PROPOSAL_MODEL for proposal in prepared)
@@ -642,40 +674,21 @@ def test_sase_planning_emits_one_summary_and_promotes_a_surviving_tail(
 
     with override_flags(typed_launch_units=True):
         plans = plan_chop_proposals(prepared)
-        assert [plan.clan for plan in plans] == ["toobig-0"] * 3
-        assert [plan.agent_name for plan in plans] == [
-            "toobig-0.large.0",
-            "toobig-0.shared.0",
-            "toobig-0.large.1",
-        ]
-        assert [plan.declares_clan for plan in plans] == [True, False, False]
-        assert [plan.clan_summary for plan in plans] == [authored_summary, None, None]
+        assert [plan.clan for plan in plans] == ["toobig-0"]
+        assert [plan.agent_name for plan in plans] == ["toobig-0.large.0"]
+        assert [plan.declares_clan for plan in plans] == [True]
+        assert [plan.clan_summary for plan in plans] == [authored_summary]
         assert sum(plan.prompt.count("%clan(") for plan in plans) == 1
         assert sum(plan.prompt.count("summary=[[") for plan in plans) == 1
         assert f"%clan(toobig-0, tribe=chop, summary=[[{authored_summary}]])" in plans[0].prompt
-        assert all("summary=[[" not in plan.prompt for plan in plans[1:])
         _assert_planned_prompts_use_medium_model([plan.prompt for plan in plans])
         _assert_planned_prompts_use_lumberjack_wait_runners([plan.prompt for plan in plans])
 
-        parsed = [extract_prompt_directives(plan.prompt)[1] for plan in plans]
-        assert parsed[0].clan_declared
-        assert parsed[0].clan == "toobig-0"
-        assert parsed[0].clan_tribe == "chop"
-        assert parsed[0].clan_summary == authored_summary
-        assert all(not directives.clan_declared for directives in parsed[1:])
-        assert all(directives.clan_summary is None for directives in parsed[1:])
-
-        accepted_tail = [replace(prepared[1], wait_on=None), *prepared[2:]]
-        tail_plans = plan_chop_proposals(accepted_tail)
-        assert [plan.agent_name for plan in tail_plans] == [
-            "toobig-0.shared.0",
-            "toobig-0.large.0",
-        ]
-        assert [plan.declares_clan for plan in tail_plans] == [True, False]
-        assert [plan.clan_summary for plan in tail_plans] == [authored_summary, None]
-        assert extract_prompt_directives(tail_plans[0].prompt)[1].clan_summary == authored_summary
-        _assert_planned_prompts_use_medium_model([plan.prompt for plan in tail_plans])
-        _assert_planned_prompts_use_lumberjack_wait_runners([plan.prompt for plan in tail_plans])
+        parsed = extract_prompt_directives(plans[0].prompt)[1]
+        assert parsed.clan_declared
+        assert parsed.clan == "toobig-0"
+        assert parsed.clan_tribe == "chop"
+        assert parsed.clan_summary == authored_summary
 
 
 def test_custom_tree_limits_and_legacy_env_target_resolution(
@@ -685,7 +698,7 @@ def test_custom_tree_limits_and_legacy_env_target_resolution(
 ) -> None:
     repo = _prepare_repo(tmp_path)
     (repo / "lib").mkdir()
-    (repo / "lib/large.py").write_text("value = 1\n", encoding="utf-8")
+    _write_lines(repo / "lib/large.py", 71)
     scanner = _fake_toobig(tmp_path)
     calls = tmp_path / "calls"
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_CALLS", str(calls))
@@ -714,6 +727,7 @@ def test_project_resolution_supplies_repo_and_workspace(
     repo = _prepare_repo(tmp_path)
     scanner = _fake_toobig(tmp_path)
     fake_bin = _fake_sase(tmp_path, repo)
+    _write_lines(repo / "src/pkg/large.py", 701)
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_CALLS", str(tmp_path / "calls"))
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_SRC", "src/pkg/large.py\\n")
@@ -832,11 +846,12 @@ def test_hard_limit_exit_1_emits_actionable_violation_proposal(
     _assert_keyed_basename_template(proposal["agent_name"], "src/pkg/large.py")
     assert proposal["clan"] == "toobig-@"
     summary_plain = Text.from_markup(proposal["clan_summary"]).plain
-    assert "◆ TOOBIG SPLIT · 1 FILE" in summary_plain
+    assert "◆ TOOBIG SPLIT · 1 OF 1 FILE" in summary_plain
     assert "▲ 1,001  src/pkg/large.py" in summary_plain
+    assert "worst-first" in summary_plain
     assert result["report"]["blocks"][0] == {
         "kind": "headline",
-        "text": "1 files over limits",
+        "text": "1 of 1 files queued",
         "tone": "error",
     }
     report_rows = next(block for block in result["report"]["blocks"] if block["kind"] == "rows")[
@@ -901,6 +916,9 @@ def test_empty_exit_1_and_other_scanner_failures_are_check_errors(
         ({"trees": []}, ""),
         ({"trees": 42}, ""),
         ({"trees": "'unterminated"}, ""),
+        ({"max_proposals": 0}, ""),
+        ({"min_floor": 0}, ""),
+        ({"cooldown_hours": -1}, ""),
         ({}, "../outside.py\\n"),
         ({}, "white space.py\\n"),
     ],
@@ -961,6 +979,7 @@ def test_absolute_scanner_paths_are_normalized_and_missing_files_are_condition_g
     run_chop_main: Callable[..., dict[str, Any]],
 ) -> None:
     repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "src/pkg/large.py", 701)
     scanner = _fake_toobig(tmp_path)
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_CALLS", str(tmp_path / "calls"))
     monkeypatch.setenv(
@@ -978,13 +997,15 @@ def test_absolute_scanner_paths_are_normalized_and_missing_files_are_condition_g
 
     proposals = result["proposed_launches"]
     _assert_raw_proposals_use_medium_model(proposals)
+    assert len(proposals) == 1
     _parse_condition_prompt(proposals[0]["prompt"], "src/pkg/large.py", 700)
-    _, missing_condition = _parse_condition_prompt(
-        proposals[1]["prompt"], "src/pkg/missing.py", 700
-    )
-    assert _run_condition(repo, missing_condition) == 1
-    assert all(not proposal.get("dedupe_key") for proposal in proposals)
-    assert "· ?" in Text.from_markup(proposals[1]["clan_summary"]).plain
+    assert proposals[0].get("wait_on") is None
+    assert _run_condition(repo, _condition_body("src/pkg/missing.py", 700)) == 1
+    assert not proposals[0].get("dedupe_key")
+    summary_plain = Text.from_markup(proposals[0]["clan_summary"]).plain
+    assert "src/pkg/missing.py" in summary_plain
+    assert "?" in summary_plain
+    assert "◆ TOOBIG SPLIT · 1 OF 2 FILES" in summary_plain
 
 
 @pytest.mark.parametrize(
@@ -1034,6 +1055,7 @@ def test_toobig_never_calls_sase_or_creates_lock_state(
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_CALLS", str(tmp_path / "calls"))
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_SRC", "src/pkg/large.py\\n")
+    _write_lines(repo / "src/pkg/large.py", 701)
 
     result = run_chop_main(
         main,
@@ -1052,7 +1074,7 @@ def test_toobig_never_calls_sase_or_creates_lock_state(
     ("line_count", "exit_code"),
     [
         (699, 1),
-        (700, 0),
+        (700, 1),
         (701, 0),
     ],
 )
@@ -1096,7 +1118,7 @@ def test_condition_body_surfaces_read_failures(tmp_path: Path) -> None:
 def test_condition_body_quotes_metacharacter_paths(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     path = "src/pkg/$(touch${IFS}INJECTED).py"
-    _write_lines(repo / path, 700)
+    _write_lines(repo / path, 701)
 
     body = _condition_body(path, 700)
 
@@ -1123,7 +1145,7 @@ def test_sase_bridge_skips_stale_queued_files_without_agent_launch(
     monkeypatch: pytest.MonkeyPatch,
     run_chop_main: Callable[..., dict[str, Any]],
 ) -> None:
-    pytest.importorskip("sase_core_rs")
+    _require_typed_chop_launch()
     paths = ["src/pkg/large.py", "src/pkg/shared.py"]
     repo = _stale_repo_behind_upstream(tmp_path, paths)
     scanner = _fake_toobig(tmp_path)
@@ -1170,9 +1192,9 @@ def test_sase_bridge_skips_stale_queued_files_without_agent_launch(
     assert launches.typed_admission is not None
     assert launches.admission_result.admission_complete
     assert summary is not None
-    assert summary.total == 2
+    assert summary.total == 1
     assert summary.launched == 0
-    assert summary.skipped == 2
+    assert summary.skipped == 1
     assert summary.condition_errors == 0
     assert summary.launch_errors == 0
 
@@ -1189,10 +1211,10 @@ def test_sase_bridge_launches_eligible_file_after_admission(
     monkeypatch: pytest.MonkeyPatch,
     run_chop_main: Callable[..., dict[str, Any]],
 ) -> None:
-    pytest.importorskip("sase_core_rs")
+    _require_typed_chop_launch()
     repo = _leaseable_repo(tmp_path)
     path = "src/pkg/large.py"
-    _write_lines(repo / path, 700)
+    _write_lines(repo / path, 701)
     _git_commit_all(repo, "large enough")
     _git_push_main(repo)
     scanner = _fake_toobig(tmp_path)
@@ -1266,12 +1288,12 @@ def test_sase_bridge_launches_eligible_file_after_admission(
         assert launches[0]["agent_name"] == directives.name
 
 
-def test_sase_bridge_promotes_next_basename_member_when_first_skips(
+def test_sase_bridge_skips_selected_file_without_promoting_unselected_backlog(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     run_chop_main: Callable[..., dict[str, Any]],
 ) -> None:
-    pytest.importorskip("sase_core_rs")
+    _require_typed_chop_launch()
     repo = _leaseable_repo(tmp_path)
     paths = ["src/pkg/large.py", "src/pkg/shared.py"]
     for path in paths:
@@ -1287,7 +1309,9 @@ def test_sase_bridge_promotes_next_basename_member_when_first_skips(
         target=_target(repo),
         variables={"toobig": str(scanner), "trees": ["src"]},
     )
-    authored_summary = result["proposed_launches"][0]["clan_summary"]
+    assert len(result["proposed_launches"]) == 1
+    assert result["proposed_launches"][0].get("wait_on") is None
+    _parse_condition_prompt(result["proposed_launches"][0]["prompt"], "src/pkg/large.py", 700)
     _write_lines(repo / paths[0], 699)
     _git_commit_all(repo, "split large")
     _git_push_main(repo)
@@ -1309,20 +1333,9 @@ def test_sase_bridge_promotes_next_basename_member_when_first_skips(
             lumberjack_wait_runners=3,
         )
         plans = plan_chop_proposals(prepared)
-        assert [plan.agent_name for plan in plans] == ["toobig-0.large.0", "toobig-0.shared.0"]
-        assert [plan.declares_clan for plan in plans] == [True, False]
+        assert [plan.agent_name for plan in plans] == ["toobig-0.large.0"]
+        assert [plan.declares_clan for plan in plans] == [True]
         _assert_planned_prompts_use_lumberjack_wait_runners([plan.prompt for plan in plans])
-        tail_plans = plan_chop_proposals([replace(prepared[1], wait_on=None)])
-        tail = extract_prompt_directives(tail_plans[0].prompt)[1]
-        assert tail_plans[0].agent_name == "toobig-0.shared.0"
-        assert tail_plans[0].declares_clan is True
-        assert tail.clan == "toobig-0"
-        assert tail.clan_declared is True
-        assert tail.clan_tribe == "chop"
-        assert tail.clan_summary == authored_summary
-        assert tail.wait_runners == 3
-        assert tail.wait_priority is None
-        _assert_planned_prompts_use_lumberjack_wait_runners([plan.prompt for plan in tail_plans])
 
         launches = launch_chop_proposals(
             lumberjack_name="maintenance",
@@ -1335,24 +1348,377 @@ def test_sase_bridge_promotes_next_basename_member_when_first_skips(
         )
 
         summary = launches.admission_result.summary
-        assert len(launches) == 1
+        assert list(launches) == []
         assert launches.typed_admission is not None
         assert launches.admission_result.admission_complete
         assert summary is not None
-        assert summary.total == 2
-        assert summary.launched == 1
+        assert summary.total == 1
+        assert summary.launched == 0
         assert summary.skipped == 1
         assert summary.condition_errors == 0
         assert summary.launch_errors == 0
-        assert len(dispatched) == 1
-        assert "%if" not in dispatched[0]
-        directives = extract_prompt_directives(dispatched[0])[1]
-        assert directives.name is not None
-        assert directives.wait_runners == 3
-        assert directives.wait_priority is None
-        assert "shared" in directives.name
-        assert "large" not in directives.name
-        assert "split_file" not in directives.name
-        assert launches[0]["clan"] == "toobig-0"
-        assert launches[0]["member_id"] == "shared.0"
-        assert launches[0]["agent_name"] == directives.name
+        assert dispatched == []
+
+
+def _split_file_paths(result: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
+    for proposal in result["proposed_launches"]:
+        prompt = proposal["prompt"]
+        marker = "#split_file:"
+        assert marker in prompt
+        paths.append(prompt.rsplit(marker, 1)[1].splitlines()[0])
+    return paths
+
+
+def test_clan_summary_marks_cooled_files() -> None:
+    summary = _render_clan_summary(
+        [
+            FileEntry("src/stuck.py", 2_000, tree="src", cooled=True),
+            FileEntry("src/hot.py", 1_200, tree="src"),
+        ],
+        1,
+        (1000, 850, 700),
+        selected=1,
+    )
+    plain = Text.from_markup(summary).plain
+    assert "src/stuck.py cooled" in plain
+    assert "src/hot.py" in plain
+    assert "src/hot.py cooled" not in plain
+
+
+def test_priority_key_orders_worst_first_across_bands_and_trees() -> None:
+    limits = (1000, 850, 700)
+    trees = ("src", "tests")
+    entries = [
+        FileEntry("tests/small.py", 750, tree="tests"),
+        FileEntry("src/missing.py", None, tree="src"),
+        FileEntry("src/mid.py", 900, tree="src"),
+        FileEntry("src/tiny.py", 800, tree="src"),
+        FileEntry("tests/huge.py", 2_000, tree="tests"),
+    ]
+    ordered = sorted(entries, key=lambda entry: _priority_key(entry, limits, trees))
+    assert [entry.path for entry in ordered] == [
+        "tests/huge.py",
+        "src/mid.py",
+        "src/tiny.py",
+        "tests/small.py",
+        "src/missing.py",
+    ]
+
+
+def test_select_entries_drops_floor_skips_cooled_then_falls_back() -> None:
+    limits = (1000, 850, 700)
+    trees = ("src", "tests")
+    floor_file = FileEntry("src/floor.py", 700, tree="src")
+    hot = FileEntry("src/hot.py", 900, tree="src")
+    worse_cooled = FileEntry("src/stuck.py", 2_000, tree="src", cooled=True)
+    unknown = FileEntry("src/missing.py", None, tree="src")
+
+    selected = _select_entries(
+        [floor_file, hot, worse_cooled],
+        limits=limits,
+        trees=trees,
+        floor=700,
+        max_proposals=1,
+    )
+    assert [entry.path for entry in selected] == ["src/hot.py"]
+
+    fallback = _select_entries(
+        [worse_cooled],
+        limits=limits,
+        trees=trees,
+        floor=700,
+        max_proposals=1,
+    )
+    assert [entry.path for entry in fallback] == ["src/stuck.py"]
+
+    missing = _select_entries(
+        [floor_file, unknown],
+        limits=limits,
+        trees=trees,
+        floor=700,
+        max_proposals=1,
+    )
+    assert [entry.path for entry in missing] == ["src/missing.py"]
+
+
+def test_scan_emits_the_worst_file_across_bands_and_trees(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: Callable[..., dict[str, Any]],
+) -> None:
+    repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "tests/huge.py", 2_000)
+    _write_lines(repo / "src/pkg/large.py", 900)
+    _write_lines(repo / "src/pkg/shared.py", 800)
+    _write_lines(repo / "tests/large.py", 750)
+    result = _scan_listed(
+        tmp_path,
+        monkeypatch,
+        run_chop_main,
+        repo,
+        {
+            "src": "src/pkg/large.py\\nsrc/pkg/shared.py\\n",
+            "tests": "tests/huge.py\\ntests/large.py\\n",
+        },
+    )
+    proposals = result["proposed_launches"]
+    assert result["status"] == "ok"
+    assert result["counters"] == {"files": 4, "proposals": 1, "trees": 2}
+    assert len(proposals) == 1
+    assert proposals[0].get("wait_on") is None
+    _parse_condition_prompt(proposals[0]["prompt"], "tests/huge.py", 700)
+    assert _split_file_paths(result) == ["tests/huge.py"]
+
+
+def test_scan_does_not_propose_a_file_at_the_floor_even_if_listed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: Callable[..., dict[str, Any]],
+) -> None:
+    repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "src/pkg/large.py", 700)
+    _write_lines(repo / "src/pkg/shared.py", 701)
+    result = _scan_listed(
+        tmp_path,
+        monkeypatch,
+        run_chop_main,
+        repo,
+        {"src": "src/pkg/large.py\\nsrc/pkg/shared.py\\n"},
+        variables={"trees": ["src"]},
+    )
+    assert result["counters"] == {"files": 2, "proposals": 1, "trees": 1}
+    assert _split_file_paths(result) == ["src/pkg/shared.py"]
+    assert result["proposed_launches"][0].get("wait_on") is None
+
+
+def test_min_floor_override_skips_the_fyi_band(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: Callable[..., dict[str, Any]],
+) -> None:
+    repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "src/pkg/large.py", 701)
+    _write_lines(repo / "src/pkg/shared.py", 851)
+    result = _scan_listed(
+        tmp_path,
+        monkeypatch,
+        run_chop_main,
+        repo,
+        {"src": "src/pkg/large.py\\nsrc/pkg/shared.py\\n"},
+        variables={"trees": ["src"], "min_floor": 850},
+    )
+    assert _split_file_paths(result) == ["src/pkg/shared.py"]
+    _parse_condition_prompt(result["proposed_launches"][0]["prompt"], "src/pkg/shared.py", 850)
+
+
+def test_max_proposals_above_one_is_rejected_when_bare_wait_names_a_runner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: Callable[..., dict[str, Any]],
+) -> None:
+    monkeypatch.setattr(
+        "bugyi_chops.toobig_split._bare_wait_injects_runner_named_wait",
+        lambda: True,
+    )
+    repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "src/pkg/large.py", 701)
+    result = _scan_listed(
+        tmp_path,
+        monkeypatch,
+        run_chop_main,
+        repo,
+        {"src": "src/pkg/large.py\\n"},
+        variables={"trees": ["src"], "max_proposals": 2},
+    )
+    assert result["status"] == "check_error"
+    assert result["proposed_launches"] == []
+    assert MAX_PROPOSALS_ERROR in result["report"]["blocks"][0]["text"]
+
+
+def test_max_proposals_above_one_prefixes_bare_wait_when_admission_order_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: Callable[..., dict[str, Any]],
+) -> None:
+    monkeypatch.setattr(
+        "bugyi_chops.toobig_split._bare_wait_injects_runner_named_wait",
+        lambda: False,
+    )
+    repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "src/pkg/large.py", 1_200)
+    _write_lines(repo / "src/pkg/shared.py", 900)
+    result = _scan_listed(
+        tmp_path,
+        monkeypatch,
+        run_chop_main,
+        repo,
+        {"src": "src/pkg/large.py\\nsrc/pkg/shared.py\\n"},
+        variables={"trees": ["src"], "max_proposals": 2},
+    )
+    proposals = result["proposed_launches"]
+    assert result["status"] == "ok"
+    assert len(proposals) == 2
+    assert all(proposal.get("wait_on") is None for proposal in proposals)
+    assert _split_file_paths(result) == ["src/pkg/large.py", "src/pkg/shared.py"]
+    assert not proposals[0]["prompt"].startswith("%wait\n")
+    assert proposals[1]["prompt"].startswith("%wait\n")
+    _parse_condition_prompt(proposals[0]["prompt"], "src/pkg/large.py", 700)
+    assert "%if::" in proposals[1]["prompt"]
+    assert "#split_file:src/pkg/shared.py" in proposals[1]["prompt"]
+
+
+def test_cooldown_skips_a_repeated_hash_then_selects_the_next_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: Callable[..., dict[str, Any]],
+) -> None:
+    repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "src/pkg/large.py", 1_200)
+    _write_lines(repo / "src/pkg/shared.py", 900)
+    listed = {"src": "src/pkg/large.py\\nsrc/pkg/shared.py\\n"}
+    variables = {"trees": ["src"], "max_attempts_per_window": 2}
+    first = _scan_listed(tmp_path, monkeypatch, run_chop_main, repo, listed, variables=variables)
+    second = _scan_listed(tmp_path, monkeypatch, run_chop_main, repo, listed, variables=variables)
+    third = _scan_listed(tmp_path, monkeypatch, run_chop_main, repo, listed, variables=variables)
+    assert _split_file_paths(first) == ["src/pkg/large.py"]
+    assert _split_file_paths(second) == ["src/pkg/large.py"]
+    assert _split_file_paths(third) == ["src/pkg/shared.py"]
+    assert all(
+        result["proposed_launches"][0].get("wait_on") is None for result in (first, second, third)
+    )
+    summary = Text.from_markup(third["proposed_launches"][0]["clan_summary"]).plain
+    assert "src/pkg/large.py cooled" in summary
+    digest = _file_digest(repo / "src/pkg/large.py")
+    assert digest is not None
+    ledger = json.loads(_ledger_path("demo").read_text(encoding="utf-8"))
+    assert ledger["version"] == 1
+    assert len(ledger["files"]["src/pkg/large.py"][digest]) == 2
+
+
+def test_all_cooled_candidates_fall_back_to_plain_priority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: Callable[..., dict[str, Any]],
+) -> None:
+    repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "src/pkg/large.py", 1_200)
+    _write_lines(repo / "src/pkg/shared.py", 900)
+    listed = {"src": "src/pkg/large.py\\nsrc/pkg/shared.py\\n"}
+    variables = {"trees": ["src"], "max_attempts_per_window": 1}
+    first = _scan_listed(tmp_path, monkeypatch, run_chop_main, repo, listed, variables=variables)
+    second = _scan_listed(tmp_path, monkeypatch, run_chop_main, repo, listed, variables=variables)
+    third = _scan_listed(tmp_path, monkeypatch, run_chop_main, repo, listed, variables=variables)
+    assert _split_file_paths(first) == ["src/pkg/large.py"]
+    assert _split_file_paths(second) == ["src/pkg/shared.py"]
+    assert _split_file_paths(third) == ["src/pkg/large.py"]
+    summary = Text.from_markup(third["proposed_launches"][0]["clan_summary"]).plain
+    assert "src/pkg/large.py cooled" in summary
+    assert "src/pkg/shared.py cooled" in summary
+
+
+def test_zero_cooldown_hours_disables_the_ledger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: Callable[..., dict[str, Any]],
+) -> None:
+    repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "src/pkg/large.py", 1_200)
+    _write_lines(repo / "src/pkg/shared.py", 900)
+    listed = {"src": "src/pkg/large.py\\nsrc/pkg/shared.py\\n"}
+    variables = {"trees": ["src"], "cooldown_hours": 0, "max_attempts_per_window": 1}
+    first = _scan_listed(tmp_path, monkeypatch, run_chop_main, repo, listed, variables=variables)
+    second = _scan_listed(tmp_path, monkeypatch, run_chop_main, repo, listed, variables=variables)
+    assert _split_file_paths(first) == ["src/pkg/large.py"]
+    assert _split_file_paths(second) == ["src/pkg/large.py"]
+    assert not _ledger_path("demo").exists()
+
+
+def test_corrupt_cooldown_ledger_degrades_without_failing_the_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: Callable[..., dict[str, Any]],
+) -> None:
+    repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "src/pkg/large.py", 701)
+    ledger_path = _ledger_path("demo")
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text("{not-json", encoding="utf-8")
+    result = _scan_listed(
+        tmp_path,
+        monkeypatch,
+        run_chop_main,
+        repo,
+        {"src": "src/pkg/large.py\\n"},
+        variables={"trees": ["src"]},
+    )
+    assert result["status"] == "ok"
+    assert _split_file_paths(result) == ["src/pkg/large.py"]
+    written = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert written["version"] == 1
+    digest = _file_digest(repo / "src/pkg/large.py")
+    assert digest is not None
+    assert digest in written["files"]["src/pkg/large.py"]
+
+
+def test_cooldown_resets_when_file_bytes_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: Callable[..., dict[str, Any]],
+) -> None:
+    repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "src/pkg/large.py", 1_200)
+    _write_lines(repo / "src/pkg/shared.py", 900)
+    listed = {"src": "src/pkg/large.py\\nsrc/pkg/shared.py\\n"}
+    variables = {"trees": ["src"], "max_attempts_per_window": 1}
+    first = _scan_listed(tmp_path, monkeypatch, run_chop_main, repo, listed, variables=variables)
+    assert _split_file_paths(first) == ["src/pkg/large.py"]
+    first_digest = _file_digest(repo / "src/pkg/large.py")
+    _write_lines(repo / "src/pkg/large.py", 1_300)
+    second = _scan_listed(tmp_path, monkeypatch, run_chop_main, repo, listed, variables=variables)
+    assert _split_file_paths(second) == ["src/pkg/large.py"]
+    second_digest = _file_digest(repo / "src/pkg/large.py")
+    assert first_digest != second_digest
+    assert hashlib.sha256((repo / "src/pkg/large.py").read_bytes()).hexdigest() == second_digest
+
+
+def test_cooldown_prunes_timestamps_outside_the_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: Callable[..., dict[str, Any]],
+) -> None:
+    repo = _prepare_repo(tmp_path)
+    path = "src/pkg/large.py"
+    _write_lines(repo / path, 1_200)
+    digest = _file_digest(repo / path)
+    assert digest is not None
+    now = datetime.now(UTC)
+    ledger_path = _ledger_path("demo")
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "files": {
+                    path: {
+                        digest: [
+                            (now - timedelta(hours=25)).isoformat(),
+                            (now - timedelta(hours=25)).isoformat(),
+                        ]
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = _scan_listed(
+        tmp_path,
+        monkeypatch,
+        run_chop_main,
+        repo,
+        {"src": "src/pkg/large.py\\n"},
+        variables={"trees": ["src"], "max_attempts_per_window": 2},
+    )
+    assert _split_file_paths(result) == [path]
+    written = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert len(written["files"][path][digest]) == 1

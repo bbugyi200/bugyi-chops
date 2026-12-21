@@ -7,7 +7,7 @@ propose maintenance work. It supplies two console scripts:
 | Script | Responsibility |
 | --- | --- |
 | `bugyi_chop_ci_watch` | Notify on CI failures, merge guarded release-please PRs, and dispatch stale heavy workflows |
-| `bugyi_chop_toobig_split` | One sequential condition-gated `%auto #split_file:<path>` agent per oversized Python file, routed through `@medium` |
+| `bugyi_chop_toobig_split` | One worst-first condition-gated `%auto #split_file:<path>` agent per scan for the largest oversized Python file, routed through `@medium` |
 
 The scripts never launch agents themselves. `bugyi_chop_toobig_split` scans and
 assembles prompts, then uses the public `sase.chops` SDK to atomically write a
@@ -38,9 +38,10 @@ published index distribution; it is not a development install. For local develop
 against this repository, see [Development and releases](#development-and-releases)
 below.
 
-All scripts require Python 3.12 or newer and `sase>=0.17.0,<0.18`. SASE 0.17.0 is the
-first compatible release series for repository-scoped release gates. The package
-also installs the `toobig` scanner used by `bugyi_chop_toobig_split`.
+All scripts require Python 3.12 or newer and `sase>=0.17.0,<0.20`. SASE 0.17.0 is the
+first compatible release series for repository-scoped release gates, and the range
+includes the 0.19.x line that athena runs. The package also installs the `toobig`
+scanner used by `bugyi_chop_toobig_split`.
 
 ## The chop result contract
 
@@ -191,7 +192,9 @@ vars:
 ## `toobig_split`
 
 `bugyi_chop_toobig_split` runs `toobig --files-only` for each configured tree,
-normalizes and de-duplicates its paths, and emits one proposal per file.
+normalizes and de-duplicates its paths, sorts the backlog worst-first, and emits
+one proposal for the highest-priority file that is still above `min_floor`
+(default `min(limits)`) and not cooling.
 
 The scanner contract is fail-closed around two healthy outcomes. Exit `0` is a
 completed scan whose stdout listing, if any, contains only informational or
@@ -206,26 +209,36 @@ Each proposal has:
 
 - the shared `toobig-@` clan template, with a keyed basename member template
   (`<basename>.{@<path-digest>}`);
-- the same Rich `clan_summary` metadata, describing the mission, file and scan-root
-  counts, configured limits, and sequential queue;
+- the same Rich `clan_summary` metadata, describing the mission, selected-of-backlog
+  counts, configured limits, floor, and worst-first queue;
 - structured `model: "@medium"`, which Axe renders as one `%model:@medium`
   directive alongside `%auto #split_file:<path>`;
 - one `%if::` Bash fence followed by `%auto #split_file:<path>` as its prompt;
 - no proposal `dedupe_key`; every scheduled scan may reconsider files that remain
   oversized;
-- `wait_on` pointing to the prior file, preserving sequential workspace allocation.
+- no `wait_on` chain. Default `max_proposals` is `1`. Values greater than `1` are
+  rejected while a bare `%wait` still becomes a runner-level named wait.
 
-The `%if` fence runs after the proposal's sequential wait and immediately before typed
-admission. SASE briefly claims a temporary numbered workspace to evaluate it — never a
-runner, agent identity, or model request — and releases that claim once the verdict is
-settled, whether the proposal is eligible or skipped. This is why a queued condition
-still sees a file an earlier agent already split even when the chop's own checkout is
-stale: the leased checkout synchronizes from the configured upstream before `%if` runs.
-The proposal skips when the target file is gone or has dropped below the configured
-floor (`min(limits)`, 700 lines in the default configuration) in that freshly leased
-checkout. A read/count failure for an existing file is a visible condition error. This
-requires SASE's `typed_launch_units` flag and a compatible SASE 0.17.x runtime; older
-SASE 0.13.x runtimes reject these directives before model dispatch.
+The `%if` fence runs immediately before typed admission. SASE briefly claims a
+temporary numbered workspace to evaluate it — never a runner, agent identity, or
+model request — and releases that claim once the verdict is settled, whether the
+proposal is eligible or skipped. This is why a queued condition still sees a file
+an earlier agent already split even when the chop's own checkout is stale: the
+leased checkout synchronizes from the configured upstream before `%if` runs. The
+proposal skips when the target file is gone or has dropped to or below the
+configured floor (`min(limits)`, 700 lines in the default configuration) in that
+freshly leased checkout. A read/count failure for an existing file is a visible
+condition error. This requires SASE's `typed_launch_units` flag and a compatible
+SASE 0.17+ runtime through the 0.19.x line; older SASE 0.13.x runtimes reject
+these directives before model dispatch.
+
+A `(path, sha256 of file bytes)` cooldown ledger at
+`${XDG_STATE_HOME:-~/.local/state}/bugyi-chops/toobig_split/<project>.json`
+records each proposal. After `max_attempts_per_window` (default `2`) attempts on
+the same content within `cooldown_hours` (default `24`), that file is skipped so
+the next worst file can take the slot. When every candidate is cooling, selection
+falls back to plain priority order. `cooldown_hours: 0` disables the ledger. An
+unreadable ledger degrades to no cooldown without failing the scan.
 
 The structured `@medium` field is the only model source. It selects SASE's
 configurable, load-balanced alias pool rather than pinning a concrete
@@ -239,11 +252,11 @@ exactly once on that declaration; clan joiners do not redeclare it. In ACE the d
 scan reads as:
 
 ```text
-◆ TOOBIG SPLIT · 3 FILES
+◆ TOOBIG SPLIT · 1 OF 3 FILES
 MISSION
 Decompose oversized Python modules into focused, reviewable units
 without changing behavior.
-2 scan roots · limits 1,000 / 850 / 700 lines · sequential queue
+2 scan roots · limits 1,000 / 850 / 700 · floor 700 · worst-first
 ```
 
 Concrete agent names look like `toobig-<token>.<basename>.<token>`, for example
@@ -265,10 +278,10 @@ axe:
       description: |-
         Propose split-file maintenance for oversized Python files once a minute
 
-        Runs every 60 seconds so the chop can notice when its hourly `run_every` window opens. Use this lane for
+        Runs every 60 seconds so the chop can notice when its 10-minute `run_every` window opens. Use this lane for
         low-cost maintenance proposals guarded by AXE, not for commit-threshold audits.
 
-        The `toobig-` clan inhibit guard prevents a new split-file scan while an earlier split swarm is still active.
+        The `toobig-` clan inhibit guard prevents a new split-file scan while an earlier split is still active.
       interval: 60
       chops:
         toobig_split:
@@ -276,14 +289,16 @@ axe:
           description: |-
             Split oversized Python files in sase
 
-            Runs `bugyi_chop_toobig_split` once per hour for the `sase` target and scans the configured `src` and
+            Runs `bugyi_chop_toobig_split` every 10 minutes for the `sase` target and scans the configured `src` and
             `tests` trees with the `1000`, `850`, and `700` line limits.
 
-            Each actionable scan emits sequential `toobig-` clan proposals. Every member rechecks the configured
-            700-line floor through `%if` after its wait and before admission, so stale files skip without allocating an
-            agent while still-oversized files launch normally. The chop sets the structured proposal model to `@medium`;
-            Axe emits `%model:@medium` and SASE consumes the alias pool at each real invocation.
-          run_every: 60m
+            Each actionable scan emits at most one worst-first `toobig-` clan proposal (`max_proposals: 1`). The
+            member rechecks the configured 700-line floor through `%if` before admission, so stale files skip without
+            allocating an agent while still-oversized files launch normally. A (path, content-hash) cooldown gives a
+            stubborn file two tries in 24 hours, then skips it until the file changes or the window elapses. The chop
+            sets the structured proposal model to `@medium`; Axe emits `%model:@medium` and SASE consumes the alias
+            pool at each real invocation.
+          run_every: 10m
           inhibit_if:
             agent_clan: {name_prefix: toobig-}
           for_each:
@@ -292,14 +307,17 @@ axe:
           vars:
             trees: [src, tests]
             limits: [1000, 850, 700]
+            max_proposals: 1
 ```
 
 The projects target source supplies both `target.workspace` and
 `target.workspace_dir`. For a literal target, provide the same fields. Compatibility
 environment variables are also accepted: `SASE_TOOBIG_SPLIT_PROJECT`,
 `SASE_TOOBIG_SPLIT_REPO_ROOT`, `SASE_TOOBIG_SPLIT_LAUNCH_REF`,
-`SASE_TOOBIG_SPLIT_TREES`, `SASE_TOOBIG_SPLIT_LIMITS`, and
-`SASE_TOOBIG_SPLIT_TOOBIG`.
+`SASE_TOOBIG_SPLIT_TREES`, `SASE_TOOBIG_SPLIT_LIMITS`,
+`SASE_TOOBIG_SPLIT_TOOBIG`, `SASE_TOOBIG_SPLIT_MAX_PROPOSALS`,
+`SASE_TOOBIG_SPLIT_MIN_FLOOR`, `SASE_TOOBIG_SPLIT_MAX_ATTEMPTS_PER_WINDOW`, and
+`SASE_TOOBIG_SPLIT_COOLDOWN_HOURS`.
 
 ## Debugging
 
