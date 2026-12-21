@@ -104,6 +104,25 @@ def _env(name: str) -> str | None:
     return first_nonblank(os.getenv(f"{ENV_PREFIX}{name}"))
 
 
+_DRY_RUN_FALSY = {"0", "false", "no", "off"}
+
+
+def _is_dry_run(invocation: ChopInvocation) -> bool:
+    try:
+        if getattr(invocation.context, "dry_run", False):
+            return True
+    except Exception:
+        pass
+    for env_name in ("SASE_JOB_DRY_RUN", "SASE_CHOP_DRY_RUN"):
+        value = os.getenv(env_name)
+        if value is None:
+            continue
+        if value.strip().lower() in _DRY_RUN_FALSY:
+            continue
+        return True
+    return False
+
+
 def _compact_detail(detail: str) -> str:
     compacted = " ".join(detail.strip().split())
     if len(compacted) <= DETAIL_LIMIT_CHARS:
@@ -945,7 +964,7 @@ def build_result(invocation: ChopInvocation) -> ChopResultBuilder:
             model=PROPOSAL_MODEL,
             wait_on=None,
         )
-    if cooldown_hours > 0 and selected:
+    if cooldown_hours > 0 and selected and not _is_dry_run(invocation):
         updated = _record_proposals(
             ledger,
             selected,

@@ -1722,3 +1722,58 @@ def test_cooldown_prunes_timestamps_outside_the_window(
     assert _split_file_paths(result) == [path]
     written = json.loads(ledger_path.read_text(encoding="utf-8"))
     assert len(written["files"][path][digest]) == 1
+
+
+def test_dry_runs_never_record_proposals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: Callable[..., dict[str, Any]],
+) -> None:
+    repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "src/pkg/large.py", 1_200)
+    _write_lines(repo / "src/pkg/shared.py", 900)
+    listed = {"src": "src/pkg/large.py\\nsrc/pkg/shared.py\\n"}
+    variables = {"trees": ["src"], "max_attempts_per_window": 2}
+    monkeypatch.setenv("SASE_JOB_DRY_RUN", "1")
+    first = _scan_listed(tmp_path, monkeypatch, run_chop_main, repo, listed, variables=variables)
+    second = _scan_listed(tmp_path, monkeypatch, run_chop_main, repo, listed, variables=variables)
+    assert _split_file_paths(first) == ["src/pkg/large.py"]
+    assert _split_file_paths(second) == ["src/pkg/large.py"]
+    assert not _ledger_path("demo").exists()
+    monkeypatch.delenv("SASE_JOB_DRY_RUN")
+    third = _scan_listed(tmp_path, monkeypatch, run_chop_main, repo, listed, variables=variables)
+    assert _split_file_paths(third) == ["src/pkg/large.py"]
+
+
+def test_dry_run_still_marks_cooled_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: Callable[..., dict[str, Any]],
+) -> None:
+    repo = _prepare_repo(tmp_path)
+    path = "src/pkg/large.py"
+    _write_lines(repo / path, 1_200)
+    _write_lines(repo / "src/pkg/shared.py", 900)
+    digest = _file_digest(repo / path)
+    assert digest is not None
+    now = datetime.now(UTC)
+    ledger_path = _ledger_path("demo")
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    before = json.dumps(
+        {
+            "version": 1,
+            "files": {path: {digest: [now.isoformat(), now.isoformat()]}},
+        }
+    )
+    ledger_path.write_text(before, encoding="utf-8")
+    monkeypatch.setenv("SASE_CHOP_DRY_RUN", "1")
+    result = _scan_listed(
+        tmp_path,
+        monkeypatch,
+        run_chop_main,
+        repo,
+        {"src": "src/pkg/large.py\\nsrc/pkg/shared.py\\n"},
+        variables={"trees": ["src"], "max_attempts_per_window": 2},
+    )
+    assert _split_file_paths(result) == ["src/pkg/shared.py"]
+    assert ledger_path.read_text(encoding="utf-8") == before

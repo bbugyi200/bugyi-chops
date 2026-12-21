@@ -238,7 +238,8 @@ records each proposal. After `max_attempts_per_window` (default `2`) attempts on
 the same content within `cooldown_hours` (default `24`), that file is skipped so
 the next worst file can take the slot. When every candidate is cooling, selection
 falls back to plain priority order. `cooldown_hours: 0` disables the ledger. An
-unreadable ledger degrades to no cooldown without failing the scan.
+unreadable ledger degrades to no cooldown without failing the scan. Dry runs
+never record proposals.
 
 The structured `@medium` field is the only model source. It selects SASE's
 configurable, load-balanced alias pool rather than pinning a concrete
