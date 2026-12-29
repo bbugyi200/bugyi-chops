@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
 import shlex
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,6 +20,8 @@ from rich.text import Text
 from sase.agent.names import iter_agent_name_key_markers
 from sase.axe.chop_proposal_launch import launch_chop_proposals
 from sase.axe.chop_proposals import plan_chop_proposals, prepare_chop_proposals
+from sase.axe.chop_script_context import ChopScriptContext
+from sase.chops import ChopLogger, ChopResultBuilder
 from sase.core.axe_chop_facade import validate_chop_result
 from sase.feature_flags import override_flags
 
@@ -46,12 +49,14 @@ from bugyi_chops.toobig_split import (
     _agent_name,
     _elide_path,
     _file_digest,
+    _finding_evidence,
     _ledger_path,
     _line_count,
     _path_digest,
     _priority_key,
     _render_clan_summary,
     _select_entries,
+    build_result,
     main,
 )
 
@@ -250,7 +255,12 @@ def _capturing_launcher(
     tmp_path: Path,
     repo: Path,
 ) -> Callable[..., list[SimpleNamespace]]:
-    def _launch(prompt: str, *, extra_env: dict[str, str]) -> list[SimpleNamespace]:
+    def _launch(
+        prompt: str,
+        *,
+        extra_env: dict[str, str],
+        **_kwargs: object,
+    ) -> list[SimpleNamespace]:
         dispatched.append(prompt)
         assert extra_env["SASE_CHOP_NAME"] == "toobig_split"
         directives = extract_prompt_directives(prompt)[1]
@@ -379,6 +389,7 @@ def _scan_listed(
     listed: dict[str, str],
     *,
     variables: dict[str, Any] | None = None,
+    set_aside: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     scanner = _fake_toobig(tmp_path)
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_CALLS", str(tmp_path / "calls"))
@@ -391,6 +402,7 @@ def _scan_listed(
         monkeypatch,
         target=_target(repo),
         variables=extra,
+        set_aside=set_aside,
     )
 
 
@@ -1777,3 +1789,343 @@ def test_dry_run_still_marks_cooled_files(
     )
     assert _split_file_paths(result) == ["src/pkg/shared.py"]
     assert ledger_path.read_text(encoding="utf-8") == before
+
+
+class _FindingsCapableResult:
+    """Minimal ChopResultBuilder double supporting findings and proposal items."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.status = kwargs.get("status", "ok")
+        self.summary = kwargs.get("summary")
+        self.reason = kwargs.get("reason")
+        self.counters = dict(kwargs.get("counters") or {})
+        self.report = kwargs.get("report")
+        self.findings: list[dict[str, str]] | None = None
+        self.proposed_launches: list[dict[str, Any]] = []
+
+    def add_finding(
+        self, item: str, evidence: str, *, title: str | None = None
+    ) -> _FindingsCapableResult:
+        finding = {"item": item, "evidence": evidence}
+        if title is not None:
+            finding["title"] = title
+        self.findings = [*(self.findings or []), finding]
+        return self
+
+    def propose(
+        self,
+        prompt: str,
+        workspace: str,
+        *,
+        proposal_id: str | None = None,
+        agent_name: str | None = None,
+        clan: str | None = None,
+        clan_summary: str | None = None,
+        model: str | None = None,
+        wait_on: int | str | None = None,
+        item: str | None = None,
+    ) -> _FindingsCapableResult:
+        proposal: dict[str, Any] = {
+            "prompt": prompt,
+            "workspace": workspace,
+            "id": proposal_id,
+            "agent_name": agent_name,
+            "clan": clan,
+            "clan_summary": clan_summary,
+            "model": model,
+            "wait_on": wait_on,
+        }
+        if item is not None:
+            proposal["item"] = item
+        self.proposed_launches.append(proposal)
+        return self
+
+
+class _LegacyResult:
+    """Minimal ChopResultBuilder double without findings or proposal items."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.status = kwargs.get("status", "ok")
+        self.summary = kwargs.get("summary")
+        self.reason = kwargs.get("reason")
+        self.counters = dict(kwargs.get("counters") or {})
+        self.report = kwargs.get("report")
+        self.proposed_launches: list[dict[str, Any]] = []
+
+    def propose(
+        self,
+        prompt: str,
+        workspace: str,
+        *,
+        proposal_id: str | None = None,
+        agent_name: str | None = None,
+        clan: str | None = None,
+        clan_summary: str | None = None,
+        model: str | None = None,
+        wait_on: int | str | None = None,
+    ) -> _LegacyResult:
+        self.proposed_launches.append(
+            {
+                "prompt": prompt,
+                "workspace": workspace,
+                "id": proposal_id,
+                "agent_name": agent_name,
+                "clan": clan,
+                "clan_summary": clan_summary,
+                "model": model,
+                "wait_on": wait_on,
+            }
+        )
+        return self
+
+
+def _direct_invocation(
+    repo: Path,
+    scanner: Path,
+    *,
+    variables: dict[str, Any] | None = None,
+    set_aside: object = None,
+    include_set_aside: bool = True,
+) -> Any:
+    ctx_kwargs: dict[str, Any] = {
+        "target": _target(repo),
+        "vars": {"toobig": str(scanner), **(variables or {})},
+        "dry_run": False,
+    }
+    if include_set_aside:
+        ctx_kwargs["set_aside"] = set_aside
+    return SimpleNamespace(context=SimpleNamespace(**ctx_kwargs), logger=ChopLogger())
+
+
+def test_finding_evidence_formats_line_counts_and_unknown() -> None:
+    assert _finding_evidence(FileEntry("a.py", 900)) == "900 lines"
+    assert _finding_evidence(FileEntry("b.py", 1)) == "1 line"
+    assert _finding_evidence(FileEntry("c.py", None)) == "unknown line count"
+
+
+def test_select_entries_skips_set_aside_and_falls_back_to_cooled_next() -> None:
+    limits = (1000, 850, 700)
+    trees = ("src", "tests")
+    worst = FileEntry("src/worst.py", 1_500, tree="src")
+    cooled_next = FileEntry("src/cooled.py", 1_100, tree="src", cooled=True)
+    active_third = FileEntry("src/active.py", 800, tree="src")
+
+    selected = _select_entries(
+        [worst, cooled_next, active_third],
+        limits=limits,
+        trees=trees,
+        floor=700,
+        max_proposals=1,
+        set_aside={"src/worst.py"},
+    )
+    assert [entry.path for entry in selected] == ["src/active.py"]
+
+    cooled_fallback = _select_entries(
+        [worst, cooled_next],
+        limits=limits,
+        trees=trees,
+        floor=700,
+        max_proposals=1,
+        set_aside={"src/worst.py"},
+    )
+    assert [entry.path for entry in cooled_fallback] == ["src/cooled.py"]
+
+    none_left = _select_entries(
+        [worst],
+        limits=limits,
+        trees=trees,
+        floor=700,
+        max_proposals=1,
+        set_aside={"src/worst.py"},
+    )
+    assert none_left == []
+
+
+def test_findings_include_cooled_and_set_aside_files_and_name_proposal_item(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "src/pkg/large.py", 1_200)
+    _write_lines(repo / "src/pkg/shared.py", 950)
+    _write_lines(repo / "src/pkg/floor.py", 700)
+    _write_lines(repo / "tests/large.py", 800)
+    scanner = _fake_toobig(tmp_path)
+    monkeypatch.setenv("BUGYI_TEST_TOOBIG_CALLS", str(tmp_path / "calls"))
+    monkeypatch.setenv(
+        "BUGYI_TEST_TOOBIG_SRC",
+        "src/pkg/large.py\\nsrc/pkg/shared.py\\nsrc/pkg/floor.py\\nsrc/pkg/missing.py\\n",
+    )
+    monkeypatch.setenv("BUGYI_TEST_TOOBIG_TESTS", "tests/large.py\\n")
+    monkeypatch.setattr("bugyi_chops._common.ChopResultBuilder", _FindingsCapableResult)
+
+    # Cool src/pkg/shared.py so cooldown skips it while findings still report it.
+    shared_digest = _file_digest(repo / "src/pkg/shared.py")
+    assert shared_digest is not None
+    now = datetime.now(UTC)
+    ledger_path = _ledger_path("demo")
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "files": {"src/pkg/shared.py": {shared_digest: [now.isoformat(), now.isoformat()]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = build_result(
+        _direct_invocation(
+            repo,
+            scanner,
+            set_aside=["src/pkg/large.py"],
+        )
+    )
+
+    assert result.status == "ok"
+    assert result.findings == [
+        {"item": "src/pkg/large.py", "evidence": "1200 lines"},
+        {"item": "src/pkg/shared.py", "evidence": "950 lines"},
+        {"item": "tests/large.py", "evidence": "800 lines"},
+        {"item": "src/pkg/missing.py", "evidence": "unknown line count"},
+    ]
+    assert len(result.proposed_launches) == 1
+    assert result.proposed_launches[0]["item"] == "tests/large.py"
+    assert "#split_file:tests/large.py" in result.proposed_launches[0]["prompt"]
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert "src/pkg/large.py" not in ledger["files"]
+
+
+def test_all_findings_set_aside_reports_findings_without_proposing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "src/pkg/large.py", 1_050)
+    scanner = _fake_toobig(tmp_path)
+    monkeypatch.setenv("BUGYI_TEST_TOOBIG_CALLS", str(tmp_path / "calls"))
+    monkeypatch.setenv("BUGYI_TEST_TOOBIG_SRC", "src/pkg/large.py\\n")
+    monkeypatch.setattr("bugyi_chops._common.ChopResultBuilder", _FindingsCapableResult)
+
+    result = build_result(
+        _direct_invocation(
+            repo,
+            scanner,
+            variables={"trees": ["src"]},
+            set_aside=["src/pkg/large.py"],
+        )
+    )
+
+    assert result.status == "no_op"
+    assert result.reason == "all_findings_set_aside"
+    assert result.findings == [{"item": "src/pkg/large.py", "evidence": "1050 lines"}]
+    assert result.proposed_launches == []
+
+
+def test_noop_scan_sets_empty_findings_list_when_sdk_supports_findings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _prepare_repo(tmp_path)
+    scanner = _fake_toobig(tmp_path)
+    monkeypatch.setenv("BUGYI_TEST_TOOBIG_CALLS", str(tmp_path / "calls"))
+    monkeypatch.setattr("bugyi_chops._common.ChopResultBuilder", _FindingsCapableResult)
+
+    result = build_result(_direct_invocation(repo, scanner, variables={"trees": ["src"]}))
+
+    assert result.status == "no_op"
+    assert result.reason == "no_files_over_limits"
+    assert result.findings == []
+
+
+def test_works_with_legacy_sase_sdk_that_has_no_findings_or_set_aside(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "src/pkg/large.py", 1_100)
+    scanner = _fake_toobig(tmp_path)
+    monkeypatch.setenv("BUGYI_TEST_TOOBIG_CALLS", str(tmp_path / "calls"))
+    monkeypatch.setattr("bugyi_chops._common.ChopResultBuilder", _LegacyResult)
+
+    noop_result = build_result(
+        _direct_invocation(repo, scanner, variables={"trees": ["src"]}, include_set_aside=False)
+    )
+    assert noop_result.status == "no_op"
+    assert not hasattr(noop_result, "findings")
+
+    monkeypatch.setenv("BUGYI_TEST_TOOBIG_SRC", "src/pkg/large.py\\n")
+    active_result = build_result(
+        _direct_invocation(repo, scanner, variables={"trees": ["src"]}, include_set_aside=False)
+    )
+    assert active_result.status == "ok"
+    assert not hasattr(active_result, "findings")
+    assert len(active_result.proposed_launches) == 1
+    assert "item" not in active_result.proposed_launches[0]
+    assert "#split_file:src/pkg/large.py" in active_result.proposed_launches[0]["prompt"]
+
+
+def test_end_to_end_findings_and_set_aside_with_current_sase_sdk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: Callable[..., dict[str, Any]],
+) -> None:
+    if not hasattr(ChopResultBuilder, "add_finding") or "set_aside" not in {
+        item.name for item in dataclasses.fields(ChopScriptContext)
+    }:
+        pytest.skip("installed sase SDK does not support findings or set_aside")
+    repo = _prepare_repo(tmp_path)
+    _write_lines(repo / "src/pkg/large.py", 1_200)
+    _write_lines(repo / "src/pkg/shared.py", 900)
+    _write_lines(repo / "tests/large.py", 750)
+    listed = {
+        "src": "src/pkg/large.py\\nsrc/pkg/shared.py\\n",
+        "tests": "tests/large.py\\n",
+    }
+    variables = {"max_attempts_per_window": 1}
+
+    # First run cools src/pkg/shared.py (when src/pkg/large.py is set aside).
+    first = _scan_listed(
+        tmp_path,
+        monkeypatch,
+        run_chop_main,
+        repo,
+        listed,
+        variables=variables,
+        set_aside=["src/pkg/large.py"],
+    )
+    validate_chop_result(first)
+    assert first["findings"] == [
+        {"item": "src/pkg/large.py", "evidence": "1200 lines"},
+        {"item": "src/pkg/shared.py", "evidence": "900 lines"},
+        {"item": "tests/large.py", "evidence": "750 lines"},
+    ]
+    assert first["proposed_launches"][0]["item"] == "src/pkg/shared.py"
+
+    # Second run skips cooled src/pkg/shared.py and set-aside src/pkg/large.py,
+    # still lists all three files in findings, and proposes tests/large.py.
+    second = _scan_listed(
+        tmp_path,
+        monkeypatch,
+        run_chop_main,
+        repo,
+        listed,
+        variables=variables,
+        set_aside=["src/pkg/large.py"],
+    )
+    validate_chop_result(second)
+    assert second["findings"] == [
+        {"item": "src/pkg/large.py", "evidence": "1200 lines"},
+        {"item": "src/pkg/shared.py", "evidence": "900 lines"},
+        {"item": "tests/large.py", "evidence": "750 lines"},
+    ]
+    assert second["proposed_launches"][0]["item"] == "tests/large.py"
+
+    # Clean scan writes an empty findings list.
+    monkeypatch.setenv("BUGYI_TEST_TOOBIG_SRC", "")
+    monkeypatch.setenv("BUGYI_TEST_TOOBIG_TESTS", "")
+    clean = _scan_listed(tmp_path, monkeypatch, run_chop_main, repo, {})
+    validate_chop_result(clean)
+    assert clean["status"] == "no_op"
+    assert clean["findings"] == []

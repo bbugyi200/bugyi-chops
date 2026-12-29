@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import shlex
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -817,6 +819,44 @@ def _is_cooling(
     return len(stamps) >= max_attempts
 
 
+def _set_aside(invocation: ChopInvocation) -> frozenset[str]:
+    raw = getattr(invocation.context, "set_aside", None)
+    if not isinstance(raw, Sequence | AbstractSet) or isinstance(raw, str | bytes):
+        return frozenset()
+    return frozenset(item.strip() for item in raw if isinstance(item, str) and item.strip())
+
+
+def _finding_evidence(entry: FileEntry) -> str:
+    if entry.line_count is None:
+        return "unknown line count"
+    unit = "line" if entry.line_count == 1 else "lines"
+    return f"{entry.line_count} {unit}"
+
+
+def _supports_findings(result: ChopResultBuilder) -> bool:
+    return callable(getattr(result, "add_finding", None)) and hasattr(result, "findings")
+
+
+def _propose_supports_item(result: ChopResultBuilder) -> bool:
+    if not _supports_findings(result):
+        return False
+    try:
+        parameters = inspect.signature(result.propose).parameters
+    except (TypeError, ValueError):
+        return False
+    return "item" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
+
+
+def _record_findings(result: ChopResultBuilder, entries: Sequence[FileEntry]) -> None:
+    if not _supports_findings(result):
+        return
+    result.findings = []
+    for entry in entries:
+        result.add_finding(entry.path, _finding_evidence(entry))
+
+
 def _select_entries(
     entries: Sequence[FileEntry],
     *,
@@ -824,8 +864,11 @@ def _select_entries(
     trees: Sequence[str],
     floor: int,
     max_proposals: int,
+    set_aside: AbstractSet[str] = frozenset(),
 ) -> list[FileEntry]:
-    candidates = [entry for entry in entries if _above_floor(entry, floor)]
+    candidates = [
+        entry for entry in entries if _above_floor(entry, floor) and entry.path not in set_aside
+    ]
     ordered = sorted(candidates, key=lambda entry: _priority_key(entry, limits, trees))
     active = [entry for entry in ordered if not entry.cooled]
     pool = active if active else ordered
@@ -889,7 +932,7 @@ def build_result(invocation: ChopInvocation) -> ChopResultBuilder:
     executable = _find_toobig(invocation, target.repo_root)
     files = _scan_files(executable, target.repo_root, trees, limits, invocation)
     if not files:
-        return result_with_summary(
+        result = result_with_summary(
             invocation,
             CHOP_NAME,
             {"trees": len(trees), "files": 0, "proposals": 0},
@@ -897,10 +940,13 @@ def build_result(invocation: ChopInvocation) -> ChopResultBuilder:
             reason="no_files_over_limits",
             report=_build_noop_report(len(trees), limits, floor=floor),
         )
+        _record_findings(result, ())
+        return result
 
     now = datetime.now(UTC)
     project = _ledger_project(invocation)
     ledger = _load_ledger(project) if cooldown_hours > 0 else {}
+    set_aside = _set_aside(invocation)
     entries = [
         FileEntry(
             path=path,
@@ -923,18 +969,26 @@ def build_result(invocation: ChopInvocation) -> ChopResultBuilder:
         )
         for entry in entries
     )
+    over_limit = sorted(
+        (entry for entry in marked if _above_floor(entry, floor)),
+        key=lambda entry: _priority_key(entry, limits, trees),
+    )
     selected = _select_entries(
         marked,
         limits=limits,
         trees=trees,
         floor=floor,
         max_proposals=max_proposals,
+        set_aside=set_aside,
     )
     rows, overflow = _target_rows(marked, limits, trees)
+    all_set_aside = bool(over_limit) and not selected and bool(set_aside)
     result = result_with_summary(
         invocation,
         CHOP_NAME,
         {"trees": len(trees), "files": len(files), "proposals": len(selected)},
+        status="no_op" if all_set_aside else "ok",
+        reason="all_findings_set_aside" if all_set_aside else None,
         report=_build_report(
             rows,
             overflow,
@@ -945,25 +999,41 @@ def build_result(invocation: ChopInvocation) -> ChopResultBuilder:
             floor=floor,
         ),
     )
-    clan_summary = _render_clan_summary(
-        marked,
-        len(trees),
-        limits,
-        selected=len(selected),
-        trees=trees,
-        floor=floor,
-    )
-    for index, entry in enumerate(selected):
-        result.propose(
-            _proposal_prompt(entry.path, floor, wait_prefix=index > 0),
-            target.workspace,
-            proposal_id=f"split-{_path_digest(entry.path)}",
-            agent_name=_agent_name(entry.path),
-            clan=CLAN_TEMPLATE,
-            clan_summary=clan_summary,
-            model=PROPOSAL_MODEL,
-            wait_on=None,
+    _record_findings(result, over_limit)
+    if selected:
+        clan_summary = _render_clan_summary(
+            marked,
+            len(trees),
+            limits,
+            selected=len(selected),
+            trees=trees,
+            floor=floor,
         )
+        propose_item = _propose_supports_item(result)
+        for index, entry in enumerate(selected):
+            if propose_item:
+                result.propose(
+                    _proposal_prompt(entry.path, floor, wait_prefix=index > 0),
+                    target.workspace,
+                    proposal_id=f"split-{_path_digest(entry.path)}",
+                    agent_name=_agent_name(entry.path),
+                    clan=CLAN_TEMPLATE,
+                    clan_summary=clan_summary,
+                    model=PROPOSAL_MODEL,
+                    wait_on=None,
+                    item=entry.path,
+                )
+            else:
+                result.propose(
+                    _proposal_prompt(entry.path, floor, wait_prefix=index > 0),
+                    target.workspace,
+                    proposal_id=f"split-{_path_digest(entry.path)}",
+                    agent_name=_agent_name(entry.path),
+                    clan=CLAN_TEMPLATE,
+                    clan_summary=clan_summary,
+                    model=PROPOSAL_MODEL,
+                    wait_on=None,
+                )
     if cooldown_hours > 0 and selected and not _is_dry_run(invocation):
         updated = _record_proposals(
             ledger,
