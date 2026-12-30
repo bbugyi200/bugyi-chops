@@ -213,7 +213,9 @@ Each proposal has:
   counts, configured limits, floor, and worst-first queue;
 - structured `model: "@medium"`, which Axe renders as one `%model:@medium`
   directive alongside `%auto #split_file:<path>`;
-- one `%if::` Bash fence followed by `%auto #split_file:<path>` as its prompt;
+- one `%if::` Bash fence followed by `%auto #split_file:<path>` as its prompt,
+  prefixed with `%queue(weight=...)` from `queue.role_weights.coder` via
+  `sase.chops.with_coder_weight` when available and configured;
 - no proposal `dedupe_key`; every scheduled scan may reconsider files that remain
   oversized;
 - no `wait_on` chain. Default `max_proposals` is `1`. Values greater than `1` are

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import sase.chops
 from rich.cells import cell_len
 from rich.style import Style
 from rich.text import Text
@@ -54,6 +55,7 @@ from bugyi_chops.toobig_split import (
     _line_count,
     _path_digest,
     _priority_key,
+    _proposal_prompt,
     _render_clan_summary,
     _select_entries,
     build_result,
@@ -2129,3 +2131,91 @@ def test_end_to_end_findings_and_set_aside_with_current_sase_sdk(
     validate_chop_result(clean)
     assert clean["status"] == "no_op"
     assert clean["findings"] == []
+
+
+def test_proposal_prompt_applies_coder_weight_helper_when_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        sase.chops,
+        "with_coder_weight",
+        lambda prompt: f"%queue(weight=4)\n{prompt}",
+        raising=False,
+    )
+    path = "src/pkg/large.py"
+    base = _admission_prompt(path, 700)
+
+    unprefixed = _proposal_prompt(path, 700, wait_prefix=False)
+    assert unprefixed == f"%queue(weight=4)\n{base}"
+    assert unprefixed.startswith("%queue(weight=4)\n%if::\n")
+    assert unprefixed.count("%if::") == 1
+    assert unprefixed.endswith(f"%auto #split_file:{path}")
+
+    prefixed = _proposal_prompt(path, 700, wait_prefix=True)
+    assert prefixed == f"%wait\n%queue(weight=4)\n{base}"
+    assert prefixed.startswith("%wait\n%queue(weight=4)\n%if::\n")
+    assert prefixed.count("%if::") == 1
+    assert prefixed.endswith(f"%auto #split_file:{path}")
+
+
+def test_proposal_prompt_is_unchanged_without_coder_weight_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(sase.chops, "with_coder_weight", raising=False)
+    path = "src/pkg/large.py"
+    base = _admission_prompt(path, 700)
+
+    unprefixed = _proposal_prompt(path, 700, wait_prefix=False)
+    assert unprefixed == base
+    assert "%queue(" not in unprefixed
+    assert unprefixed.count("%if::") == 1
+    assert unprefixed.endswith(f"%auto #split_file:{path}")
+
+    prefixed = _proposal_prompt(path, 700, wait_prefix=True)
+    assert prefixed == f"%wait\n{base}"
+    assert "%queue(" not in prefixed
+    assert prefixed.count("%if::") == 1
+    assert prefixed.endswith(f"%auto #split_file:{path}")
+
+
+def test_weighted_proposal_keeps_if_fence_and_wait_runners_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: Callable[..., dict[str, Any]],
+) -> None:
+    monkeypatch.setattr(
+        sase.chops,
+        "with_coder_weight",
+        lambda prompt: f"%queue(weight=4)\n{prompt}",
+        raising=False,
+    )
+    repo = _prepare_repo(tmp_path)
+    path = "src/pkg/large.py"
+    _write_lines(repo / path, 701)
+
+    result = _scan_listed(
+        tmp_path,
+        monkeypatch,
+        run_chop_main,
+        repo,
+        {"src": f"{path}\\n"},
+    )
+    raw_prompt = result["proposed_launches"][0]["prompt"]
+    assert raw_prompt.startswith("%queue(weight=4)\n%if::\n")
+    assert raw_prompt.count("%if::") == 1
+    assert raw_prompt.endswith(f"%auto #split_file:{path}")
+
+    prepared = prepare_chop_proposals("toobig_split", result, lumberjack_wait_runners=20)
+    _freeze_agent_name_allocation(monkeypatch)
+    with override_flags(typed_launch_units=True):
+        plans = plan_chop_proposals(prepared)
+        planned_prompt = plans[0].prompt
+        assert planned_prompt.count("%if::") == 1
+        assert planned_prompt.strip().endswith(f"%auto #split_file:{path}")
+        assert "%queue(weight=4)" in planned_prompt
+        assert "%queue(capacity=20)" in planned_prompt or "%queue(runners=20)" in planned_prompt
+        _, directives = extract_prompt_directives(planned_prompt)
+        assert directives.if_code is not None
+        assert directives.wait_runners == 20
+        if hasattr(directives, "queue_weight"):
+            assert directives.queue_weight == 4.0

@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import sase.chops
 from rich.text import Text
 from sase.chops import ChopInvocation, ChopReport, ChopResultBuilder, Tone
 
@@ -509,8 +510,15 @@ def _admission_prompt(path: str, floor: int) -> str:
     )
 
 
+def _with_coder_weight(prompt: str) -> str:
+    helper = getattr(sase.chops, "with_coder_weight", None)
+    if callable(helper):
+        return str(helper(prompt))
+    return prompt
+
+
 def _proposal_prompt(path: str, floor: int, *, wait_prefix: bool) -> str:
-    prompt = _admission_prompt(path, floor)
+    prompt = _with_coder_weight(_admission_prompt(path, floor))
     if wait_prefix:
         return f"%wait\n{prompt}"
     return prompt
