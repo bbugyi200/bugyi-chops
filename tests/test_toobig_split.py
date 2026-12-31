@@ -2085,9 +2085,30 @@ def test_end_to_end_findings_and_set_aside_with_current_sase_sdk(
     assert clean["findings"] == []
 
 
+def test_proposal_prompt_prefers_the_worker_role_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name, prefix in (
+        ("with_worker_role", "%role:worker"),
+        ("with_coder_weight", "%queue(weight=4)"),
+    ):
+        monkeypatch.setattr(
+            sase.chops,
+            name,
+            lambda prompt, prefix=prefix: f"{prefix}\n{prompt}",
+            raising=False,
+        )
+    path = "src/pkg/large.py"
+    assert (
+        _proposal_prompt(path, 700, wait_prefix=False)
+        == f"%role:worker\n{_admission_prompt(path, 700)}"
+    )
+
+
 def test_proposal_prompt_applies_coder_weight_helper_when_present(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delattr(sase.chops, "with_worker_role", raising=False)
     monkeypatch.setattr(
         sase.chops,
         "with_coder_weight",
@@ -2113,6 +2134,7 @@ def test_proposal_prompt_applies_coder_weight_helper_when_present(
 def test_proposal_prompt_is_unchanged_without_coder_weight_helper(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delattr(sase.chops, "with_worker_role", raising=False)
     monkeypatch.delattr(sase.chops, "with_coder_weight", raising=False)
     path = "src/pkg/large.py"
     base = _admission_prompt(path, 700)
@@ -2135,6 +2157,7 @@ def test_weighted_proposal_keeps_if_fence_and_wait_runners_budget(
     monkeypatch: pytest.MonkeyPatch,
     run_chop_main: Callable[..., dict[str, Any]],
 ) -> None:
+    monkeypatch.delattr(sase.chops, "with_worker_role", raising=False)
     monkeypatch.setattr(
         sase.chops,
         "with_coder_weight",

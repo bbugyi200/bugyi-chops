@@ -216,8 +216,10 @@ Each proposal has:
 - structured `model: "@medium"`, which Axe renders as one `%model:@medium`
   directive alongside `%auto #split_file:<path>`;
 - one `%if::` Bash fence followed by `%auto #split_file:<path>` as its prompt,
-  prefixed with `%queue(weight=...)` from `queue.role_weights.coder` via
-  `sase.chops.with_coder_weight` when available and configured;
+  prefixed with `%role:worker` via `sase.chops.with_worker_role`, so the launch uses
+  the target project's `roles.worker` settings. An older SASE that only has
+  `with_coder_weight` gets a `%queue(weight=...)` prefix instead, and one with
+  neither gets no prefix;
 - no proposal `dedupe_key`; every scheduled scan may reconsider files that remain
   oversized;
 - no `wait_on` chain. Default `max_proposals` is `1`. Values greater than `1` are

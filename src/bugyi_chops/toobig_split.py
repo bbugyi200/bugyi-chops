@@ -511,15 +511,17 @@ def _admission_prompt(path: str, floor: int) -> str:
     )
 
 
-def _with_coder_weight(prompt: str) -> str:
-    helper = getattr(sase.chops, "with_coder_weight", None)
-    if callable(helper):
-        return str(helper(prompt))
+def _with_worker_role(prompt: str) -> str:
+    # SASE before `%role` can only name the weight, and older ones not even that.
+    for name in ("with_worker_role", "with_coder_weight"):
+        helper = getattr(sase.chops, name, None)
+        if callable(helper):
+            return str(helper(prompt))
     return prompt
 
 
 def _proposal_prompt(path: str, floor: int, *, wait_prefix: bool) -> str:
-    prompt = _with_coder_weight(_admission_prompt(path, floor))
+    prompt = _with_worker_role(_admission_prompt(path, floor))
     if wait_prefix:
         return f"%wait\n{prompt}"
     return prompt
