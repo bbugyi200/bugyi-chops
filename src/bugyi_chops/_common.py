@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import subprocess
@@ -141,6 +142,24 @@ def result_with_summary(
         reason=reason,
         counters=dict(counters),
         report=report,
+    )
+
+
+def supports_findings(result: ChopResultBuilder) -> bool:
+    """Return whether this SASE lets a job report what is false."""
+
+    return callable(getattr(result, "add_finding", None)) and hasattr(result, "findings")
+
+
+def propose_supports_item(result: ChopResultBuilder) -> bool:
+    if not supports_findings(result):
+        return False
+    try:
+        parameters = inspect.signature(result.propose).parameters
+    except (TypeError, ValueError):
+        return False
+    return "item" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
     )
 
 

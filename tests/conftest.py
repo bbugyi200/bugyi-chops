@@ -55,3 +55,53 @@ def run_chop(
 @pytest.fixture
 def run_chop_main() -> Callable[..., dict[str, Any]]:
     return run_chop
+
+
+class FindingsCapableResult:
+    """Minimal ChopResultBuilder double supporting findings and proposal items."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.status = kwargs.get("status", "ok")
+        self.summary = kwargs.get("summary")
+        self.reason = kwargs.get("reason")
+        self.counters = dict(kwargs.get("counters") or {})
+        self.report = kwargs.get("report")
+        self.findings: list[dict[str, str]] | None = None
+        self.proposed_launches: list[dict[str, Any]] = []
+
+    def add_finding(
+        self, item: str, evidence: str, *, title: str | None = None
+    ) -> FindingsCapableResult:
+        finding = {"item": item, "evidence": evidence}
+        if title is not None:
+            finding["title"] = title
+        self.findings = [*(self.findings or []), finding]
+        return self
+
+    def propose(
+        self,
+        prompt: str,
+        workspace: str,
+        *,
+        proposal_id: str | None = None,
+        agent_name: str | None = None,
+        clan: str | None = None,
+        clan_summary: str | None = None,
+        model: str | None = None,
+        wait_on: int | str | None = None,
+        item: str | None = None,
+    ) -> FindingsCapableResult:
+        proposal: dict[str, Any] = {
+            "prompt": prompt,
+            "workspace": workspace,
+            "id": proposal_id,
+            "agent_name": agent_name,
+            "clan": clan,
+            "clan_summary": clan_summary,
+            "model": model,
+            "wait_on": wait_on,
+        }
+        if item is not None:
+            proposal["item"] = item
+        self.proposed_launches.append(proposal)
+        return self

@@ -31,6 +31,8 @@ try:
 except ImportError:  # older sase without the macro rename
     from sase.xprompt.directives import extract_prompt_directives
 
+from conftest import FindingsCapableResult
+
 from bugyi_chops._common import safe_fragment
 from bugyi_chops.toobig_split import (
     CLAN_SUMMARY_FACTS_STYLE,
@@ -1793,56 +1795,6 @@ def test_dry_run_still_marks_cooled_files(
     assert ledger_path.read_text(encoding="utf-8") == before
 
 
-class _FindingsCapableResult:
-    """Minimal ChopResultBuilder double supporting findings and proposal items."""
-
-    def __init__(self, **kwargs: Any) -> None:
-        self.status = kwargs.get("status", "ok")
-        self.summary = kwargs.get("summary")
-        self.reason = kwargs.get("reason")
-        self.counters = dict(kwargs.get("counters") or {})
-        self.report = kwargs.get("report")
-        self.findings: list[dict[str, str]] | None = None
-        self.proposed_launches: list[dict[str, Any]] = []
-
-    def add_finding(
-        self, item: str, evidence: str, *, title: str | None = None
-    ) -> _FindingsCapableResult:
-        finding = {"item": item, "evidence": evidence}
-        if title is not None:
-            finding["title"] = title
-        self.findings = [*(self.findings or []), finding]
-        return self
-
-    def propose(
-        self,
-        prompt: str,
-        workspace: str,
-        *,
-        proposal_id: str | None = None,
-        agent_name: str | None = None,
-        clan: str | None = None,
-        clan_summary: str | None = None,
-        model: str | None = None,
-        wait_on: int | str | None = None,
-        item: str | None = None,
-    ) -> _FindingsCapableResult:
-        proposal: dict[str, Any] = {
-            "prompt": prompt,
-            "workspace": workspace,
-            "id": proposal_id,
-            "agent_name": agent_name,
-            "clan": clan,
-            "clan_summary": clan_summary,
-            "model": model,
-            "wait_on": wait_on,
-        }
-        if item is not None:
-            proposal["item"] = item
-        self.proposed_launches.append(proposal)
-        return self
-
-
 class _LegacyResult:
     """Minimal ChopResultBuilder double without findings or proposal items."""
 
@@ -1959,7 +1911,7 @@ def test_findings_include_cooled_and_set_aside_files_and_name_proposal_item(
         "src/pkg/large.py\\nsrc/pkg/shared.py\\nsrc/pkg/floor.py\\nsrc/pkg/missing.py\\n",
     )
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_TESTS", "tests/large.py\\n")
-    monkeypatch.setattr("bugyi_chops._common.ChopResultBuilder", _FindingsCapableResult)
+    monkeypatch.setattr("bugyi_chops._common.ChopResultBuilder", FindingsCapableResult)
 
     # Cool src/pkg/shared.py so cooldown skips it while findings still report it.
     shared_digest = _file_digest(repo / "src/pkg/shared.py")
@@ -2008,7 +1960,7 @@ def test_all_findings_set_aside_reports_findings_without_proposing(
     scanner = _fake_toobig(tmp_path)
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_CALLS", str(tmp_path / "calls"))
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_SRC", "src/pkg/large.py\\n")
-    monkeypatch.setattr("bugyi_chops._common.ChopResultBuilder", _FindingsCapableResult)
+    monkeypatch.setattr("bugyi_chops._common.ChopResultBuilder", FindingsCapableResult)
 
     result = build_result(
         _direct_invocation(
@@ -2032,7 +1984,7 @@ def test_noop_scan_sets_empty_findings_list_when_sdk_supports_findings(
     repo = _prepare_repo(tmp_path)
     scanner = _fake_toobig(tmp_path)
     monkeypatch.setenv("BUGYI_TEST_TOOBIG_CALLS", str(tmp_path / "calls"))
-    monkeypatch.setattr("bugyi_chops._common.ChopResultBuilder", _FindingsCapableResult)
+    monkeypatch.setattr("bugyi_chops._common.ChopResultBuilder", FindingsCapableResult)
 
     result = build_result(_direct_invocation(repo, scanner, variables={"trees": ["src"]}))
 

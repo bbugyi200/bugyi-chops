@@ -2,11 +2,12 @@
 
 `bugyi-chops` is Bryan Bugyi's community [SASE](https://sase.sh/) plugin for
 scheduled Axe jobs that watch repository health, submit guarded release PRs, and
-propose maintenance work. It supplies two console scripts:
+propose maintenance work. It supplies three console scripts:
 
 | Script | Responsibility |
 | --- | --- |
 | `bugyi_chop_ci_watch` | Notify on CI failures, merge guarded release-please PRs, and dispatch stale heavy workflows |
+| `bugyi_chop_release_watch` | Notice that a scheduled release train stopped landing, and propose one repair |
 | `bugyi_chop_toobig_split` | One worst-first condition-gated `%auto #split_file:<path>` agent per scan for the largest oversized Python file, routed through `@medium` |
 
 The scripts never launch agents themselves. `bugyi_chop_toobig_split` scans and
@@ -70,7 +71,8 @@ launches anything, injects the workspace/name/tribe scaffold, honors `wait_on`
 dependencies, filters duplicate proposals, and tracks linked agents through
 `action_succeeded` or `action_failed`. The prompts here may use inline macros such
 as `#pr` and `#split_file`; they never use forbidden standalone `#!workflow`
-references. This proposal contract governs `bugyi_chop_toobig_split`.
+references. This proposal contract governs `bugyi_chop_toobig_split` and
+`bugyi_chop_release_watch`.
 `bugyi_chop_ci_watch` always returns an empty `proposed_launches` list.
 
 ## `ci_watch`
@@ -321,6 +323,48 @@ environment variables are also accepted: `SASE_TOOBIG_SPLIT_PROJECT`,
 `SASE_TOOBIG_SPLIT_TOOBIG`, `SASE_TOOBIG_SPLIT_MAX_PROPOSALS`,
 `SASE_TOOBIG_SPLIT_MIN_FLOOR`, `SASE_TOOBIG_SPLIT_MAX_ATTEMPTS_PER_WINDOW`, and
 `SASE_TOOBIG_SPLIT_COOLDOWN_HOURS`.
+
+## `release_watch`
+
+`bugyi_chop_release_watch` reports one finding when bob-cli's daily release train has
+stopped landing: commits wait since the last release, and the scheduled attempts since
+then failed or were cancelled on at least two New York days. A later attempt that
+succeeded starts the count again. The evidence names the jobs of the newest attempt that
+failed, the number of attempts, and the number of waiting commits.
+
+It only reads: `gh api` with `GET`, and `sase bead list` in the project's checkout.
+
+- **Paused train:** no finding, and nothing starts. The train counts as paused unless
+  the repository variable `RELEASES_PAUSED` is exactly `false`.
+- **Unknown state:** GitHub or the bead store cannot be read. The result is
+  `check_error`, so nothing starts and no run gets a verdict.
+- **Untried repair:** a repair of the standing task is done, but no completed attempt
+  started after that. This is also `check_error`, because only the next train can prove
+  the repair. Expect it for up to a day after each repair.
+
+The finding is named after the last release, such as `release after v0.10.0`. So misses
+stop counting against it once a release lands. The job needs a SASE whose jobs can
+report findings, and is meant for a standing task whose runs a
+person reviews:
+
+```yaml
+release_watch:
+  script: bugyi_chop_release_watch
+  run_every: 3h
+  standing: release
+  runs:
+    review: each
+  for_each:
+    source: projects
+    names: [bob-cli]
+  vars:
+    repo: bobs-org/bob-cli
+```
+
+Only `vars.repo` is required. The others are `workflow` (`release.yml`), `branch`
+(`master`), `paused_variable` (`RELEASES_PAUSED`), `standing_key` (`release`, the same
+as the job's `standing`), `gh_bin` and `sase_bin`. The proposed prompt follows bob-cli's
+own release rules, so another repository needs its own prompt first.
 
 ## Debugging
 

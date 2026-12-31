@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import inspect
 import json
 import os
 import shlex
@@ -27,9 +26,11 @@ from bugyi_chops._common import (
     context_vars,
     first_nonblank,
     normalize_workspace,
+    propose_supports_item,
     result_with_summary,
     run_chop,
     safe_fragment,
+    supports_findings,
     target_label,
 )
 from bugyi_chops._report import (
@@ -841,24 +842,8 @@ def _finding_evidence(entry: FileEntry) -> str:
     return f"{entry.line_count} {unit}"
 
 
-def _supports_findings(result: ChopResultBuilder) -> bool:
-    return callable(getattr(result, "add_finding", None)) and hasattr(result, "findings")
-
-
-def _propose_supports_item(result: ChopResultBuilder) -> bool:
-    if not _supports_findings(result):
-        return False
-    try:
-        parameters = inspect.signature(result.propose).parameters
-    except (TypeError, ValueError):
-        return False
-    return "item" in parameters or any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
-    )
-
-
 def _record_findings(result: ChopResultBuilder, entries: Sequence[FileEntry]) -> None:
-    if not _supports_findings(result):
+    if not supports_findings(result):
         return
     result.findings = []
     for entry in entries:
@@ -1017,7 +1002,7 @@ def build_result(invocation: ChopInvocation) -> ChopResultBuilder:
             trees=trees,
             floor=floor,
         )
-        propose_item = _propose_supports_item(result)
+        propose_item = propose_supports_item(result)
         for index, entry in enumerate(selected):
             if propose_item:
                 result.propose(

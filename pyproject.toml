@@ -39,6 +39,7 @@ Issues = "https://github.com/bbugyi200/bugyi-chops/issues"
 
 [project.scripts]
 bugyi_chop_ci_watch = "bugyi_chops.ci_watch:main"
+bugyi_chop_release_watch = "bugyi_chops.release_watch:main"
 bugyi_chop_toobig_split = "bugyi_chops.toobig_split:main"
 
 [dependency-groups]
