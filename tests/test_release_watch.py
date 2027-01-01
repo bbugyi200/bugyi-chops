@@ -147,7 +147,7 @@ def check(
     """Run the job body with a result builder that takes findings."""
     monkeypatch.setattr(_common, "ChopResultBuilder", FindingsCapableResult)
 
-    def run(**context: Any) -> FindingsCapableResult:
+    def run(*, can_report_undecided: bool = False, **context: Any) -> FindingsCapableResult:
         from types import SimpleNamespace
 
         from sase.chops import ChopLogger
@@ -162,7 +162,11 @@ def check(
             "set_aside": [],
             **context,
         }
-        invocation: Any = SimpleNamespace(context=SimpleNamespace(**values), logger=ChopLogger())
+        invocation: Any = SimpleNamespace(
+            context=SimpleNamespace(**values),
+            logger=ChopLogger(),
+            can_report_undecided=can_report_undecided,
+        )
         result: Any = release_watch.build_result(invocation)
         assert isinstance(result, FindingsCapableResult)
         return result
@@ -258,8 +262,34 @@ def test_an_item_that_is_set_aside_is_still_found(check: Check) -> None:
 
 def test_a_repair_that_no_attempt_tried_is_not_judged(train: FakeTrain, check: Check) -> None:
     train.repair("2026-12-30T18:30:00Z")
-    with pytest.raises(release_watch.ReleaseWatchError, match="has tried bob-cli-r1"):
-        check()
+    result = check(can_report_undecided=True)
+    told = "no release attempt has tried bob-cli-r1 yet"
+    assert (result.status, result.reason) == ("undecided", told)
+    assert result.summary == "release_watch: proposals=0 reason=repair_untried"
+    assert result.report is not None
+    [headline] = result.report.to_dict()["blocks"]
+    assert (headline["text"], headline["tone"]) == (told, "info")
+    # An empty list would claim that the repair works.
+    assert result.findings is None and result.proposed_launches == []
+
+
+def test_an_untried_repair_is_an_error_for_an_older_sase(
+    train: FakeTrain,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_chop_main: RunChop,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    train.repair("2026-12-30T18:30:00Z")
+    result = run_chop_main(
+        main,
+        tmp_path,
+        monkeypatch,
+        target={"name": "bob-cli", "workspace_dir": str(tmp_path)},
+        variables={"repo": "bobs-org/bob-cli"},
+    )
+    assert (result["status"], result["proposed_launches"]) == ("check_error", [])
+    assert "no release attempt has tried bob-cli-r1" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

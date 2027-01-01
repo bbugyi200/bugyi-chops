@@ -342,6 +342,29 @@ def _nothing(invocation: ChopInvocation, reason: str, detail: str) -> ChopResult
     return result
 
 
+def _untried(invocation: ChopInvocation, repair: str) -> ChopResultBuilder:
+    """Say that only the next train can judge *repair*.
+
+    The result has no findings: an empty list would claim that the train is fine.
+    """
+    if not getattr(invocation, "can_report_undecided", False):
+        # An older SASE has no better word for it.
+        raise ReleaseWatchError(f"cannot tell yet: no release attempt has tried {repair}")
+    undecided: Any = "undecided"  # not in the status type of an older SASE
+    told = f"no release attempt has tried {repair} yet"
+    result = result_with_summary(
+        invocation,
+        CHOP_NAME,
+        {"proposals": 0},
+        status=undecided,
+        reason="repair_untried",
+        report=start_report("release watch").headline(told, tone="info"),
+    )
+    # The summary line takes only a single word, and people read this sentence.
+    result.reason = told
+    return result
+
+
 def build_result(invocation: ChopInvocation) -> ChopResultBuilder:
     settings = Settings.from_invocation(invocation)
     reader = Reader(settings, target_workspace_dir(invocation))
@@ -355,7 +378,7 @@ def build_result(invocation: ChopInvocation) -> ChopResultBuilder:
     if waiting == 0:
         return _nothing(invocation, "nothing_to_release", f"{release.tag} has every commit")
     if repair := untried_repair(reader.repairs(), streak[-1]):
-        raise ReleaseWatchError(f"cannot tell yet: no release attempt has tried {repair}")
+        return _untried(invocation, repair)
 
     item = item_of(release)
     evidence = evidence_of(release, streak, reader.failed_jobs(streak[-1]), waiting)

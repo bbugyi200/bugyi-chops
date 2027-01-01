@@ -40,9 +40,8 @@ against this repository, see [Development and releases](#development-and-release
 below.
 
 All scripts require Python 3.12 or newer and `sase>=0.17.0,<0.20`. SASE 0.17.0 is the
-first compatible release series for repository-scoped release gates, and the range
-includes the 0.19.x line that athena runs. The package also installs the `toobig`
-scanner used by `bugyi_chop_toobig_split`.
+first compatible release series for repository-scoped release gates. The package also
+installs the `toobig` scanner used by `bugyi_chop_toobig_split`.
 
 ## The chop result contract
 
@@ -66,7 +65,8 @@ Axe invokes a configured script as `<script> --context <context.json>` and suppl
 }
 ```
 
-`status` is `ok`, `no_op`, or `check_error`. Axe validates the entire result before it
+`status` is `ok`, `no_op`, `check_error`, or, on a SASE that accepts it, `undecided`: the
+check ran well, and the answer isn't known yet. Axe validates the entire result before it
 launches anything, injects the workspace/name/tribe scaffold, honors `wait_on`
 dependencies, filters duplicate proposals, and tracks linked agents through
 `action_succeeded` or `action_failed`. The prompts here may use inline macros such
@@ -341,8 +341,10 @@ It only reads: `gh api` with `GET`, and `sase bead list` in the project's checko
 - **Unknown state:** GitHub or the bead store cannot be read. The result is
   `check_error`, so nothing starts and no run gets a verdict.
 - **Untried repair:** a repair of the standing task is done, but no completed attempt
-  started after that. This is also `check_error`, because only the next train can prove
-  the repair. Expect it for up to a day after each repair.
+  started after that. The result is `undecided`, because only the next train can prove
+  the repair. It isn't an error, and no run gets a verdict. Expect it for up to a day
+  after each repair. If the installed SASE or its core doesn't know `undecided`, the
+  result is `check_error` instead, and SASE reports it as an error.
 
 The finding is named after the last release, such as `release after v0.10.0`. So misses
 stop counting against it once a release lands. The job needs a SASE whose jobs can
